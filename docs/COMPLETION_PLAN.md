@@ -146,8 +146,9 @@ SDK source snapshot or final binary.
 
 ## 9. Performance and E2E scope
 
-- [ ] Record cold/warm startup, transform/HMR latency, build time, SSR concurrency and RSS.
-- [ ] Set budgets from measured baselines and attach reproducible fixtures/hardware metadata.
+- [x] Record first/warm CLI startup, transform latency, HMR server broadcast/invalidation latency, build time, streaming SSR concurrency and RSS in `scripts/performance.py`.
+- [ ] Measure true cold-cache startup and browser-application HMR latency; the current harness measures first/warm process startup and server broadcast/invalidation latency.
+- [x] Set release-binary smoke budgets and attach the deterministic fixture plus hardware metadata in each performance report.
 - [ ] Preserve the completed 51-task E2E scope and its engine-specific exclusions.
 - [ ] Track wider Playwright members separately; completion of the 51 tasks is not full parity.
 - [ ] WebKit and managed browser distribution remain separate expansion milestones.
@@ -167,9 +168,12 @@ FERRITE_CHROMIUM_PATH=/path/to/chrome FERRITE_FIREFOX_PATH=/path/to/firefox \
 
 # Slow generated binary build and HTTP execution.
 python3 scripts/acceptance.py --profile standalone
+
+# Release-binary performance smoke budgets; no browser or Node prerequisite.
+python3 scripts/acceptance.py --profile performance
 ```
 
-Profiles: `core`, `runtime`, `frameworks`, `standalone`, `e2e`, `all`. Reports and
+Profiles: `core`, `runtime`, `frameworks`, `standalone`, `e2e`, `rust-only`, `performance`, `all`. Reports and
 logs default to `.ferrite/acceptance/`; select `--report /path/report.json` to
 retain another run. `--timeout` bounds each command. Browser and package/compiler
 prerequisites are explicit, never installed or substituted by the runner.

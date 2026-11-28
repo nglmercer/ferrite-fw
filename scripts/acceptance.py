@@ -27,7 +27,7 @@ def exact(package, target, name, features=None):
     return command + [name, "--", "--ignored", "--exact", "--nocapture"]
 
 
-def plan(profile):
+def plan(profile, performance_report=None):
     commands = []
     if profile in ("core", "all"):
         commands.append(["cargo", "test", "--workspace", "--exclude", "ferrite-e2e", "--locked"])
@@ -103,6 +103,17 @@ def plan(profile):
             commands.append(exact("ferrite-test", "ssr_documents", "cli_streamed_documents_prerender_without_node", "rquickjs"))
             for name in ("standalone_rquickjs_runtime_renders_and_recovers_without_node", "standalone_streaming_renders_and_recovers_without_node"):
                 commands.append(exact("ferrite-test", "standalone", name, "rquickjs"))
+    if profile in ("performance", "all"):
+        commands.append(["cargo", "build", "--release", "--locked", "-p", "ferrite-cli", "--features", "rquickjs"])
+        report = performance_report or (ROOT / ".ferrite/performance/report.json")
+        commands.append([
+            sys.executable,
+            "scripts/performance.py",
+            "--budgets",
+            str(ROOT / "scripts/performance-budgets.json"),
+            "--report",
+            str(report),
+        ])
     if profile in ("standalone", "all"):
         for name in ("standalone_build_compiles_and_serves", "standalone_ssr_build_compiles_and_renders_without_node"):
             commands.append(exact("ferrite-test", "standalone", name, "rquickjs"))
@@ -130,7 +141,8 @@ def environment_evidence(env):
 
 
 def run(args):
-    commands = plan(args.profile)
+    performance_report = args.report.with_name(f"{args.report.stem}-performance.json") if args.profile in ("performance", "all") else None
+    commands = plan(args.profile, performance_report)
     if args.list:
         print(json.dumps(commands, indent=2))
         return 0
@@ -176,7 +188,9 @@ def run(args):
     if any(command[:2] == ["cargo", "build"] and "ferrite-cli" in command for command in commands):
         # Respect Cargo's target directory when locating the freshly built CLI.
         metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"], cwd=ROOT, env=env))
-        env["FERRITE_CLI_PATH"] = str(Path(metadata["target_directory"]) / "debug" / ("ferrite.exe" if os.name == "nt" else "ferrite"))
+        release = any("--release" in command for command in commands if command[:2] == ["cargo", "build"] and "ferrite-cli" in command)
+        profile_dir = "release" if release else "debug"
+        env["FERRITE_CLI_PATH"] = str(Path(metadata["target_directory"]) / profile_dir / ("ferrite.exe" if os.name == "nt" else "ferrite"))
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     report = {"schema": 1, "profile": args.profile, "revision": revision, "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)), "platform": platform.platform(), "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "status": "running", "gates": []}
     report["environment"] = environment_evidence(env)
@@ -223,7 +237,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=("core", "runtime", "frameworks", "production", "ssr", "standalone", "e2e", "rust-only", "all"), default="runtime")
+    parser.add_argument("--profile", choices=("core", "runtime", "frameworks", "production", "ssr", "standalone", "e2e", "rust-only", "performance", "all"), default="runtime")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--report", type=Path, default=ROOT / ".ferrite/acceptance/report.json")
     parser.add_argument("--timeout", type=int, default=1800, help="maximum seconds per gate")
