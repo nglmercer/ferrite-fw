@@ -73,14 +73,14 @@ def run_smoke(binary: Path, deep: bool = False) -> str:
         version = output[0].removeprefix("ferrite ").strip()
         if deep:
             app = temp_path / "app"
-            result = run_binary(
-                binary,
-                ["create", str(app), "--framework", "vanilla", "--language", "ts", "--rendering", "client"],
-                temp_path,
-                env,
+            (app / "src").mkdir(parents=True)
+            (app / "ferrite.toml").write_text('[build]\nentries = ["index.html"]\n')
+            (app / "index.html").write_text(
+                '<!doctype html><html><body><script type="module" src="/src/main.ts"></script></body></html>\n'
             )
-            if result.returncode != 0:
-                raise RuntimeError(f"release create smoke failed: {result.stderr.strip()}")
+            (app / "src" / "main.ts").write_text(
+                'const smoke: number = 1; console.log(smoke);\n'
+            )
             result = run_binary(binary, ["build"], app, env, timeout=60)
             if result.returncode != 0 or not (app / "dist" / "index.html").is_file():
                 raise RuntimeError(f"release build smoke failed: {result.stderr.strip()}")

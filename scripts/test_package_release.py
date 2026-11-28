@@ -20,8 +20,7 @@ def fake_binary(path: Path, payload_footer: bool = False) -> None:
     path.write_bytes(
         b"#!/bin/sh\n"
         b"if [ \"$1\" = \"--version\" ]; then echo 'ferrite 9.9.9'; exit 0; fi\n"
-        b"if [ \"$1\" = \"create\" ]; then /bin/mkdir -p \"$2/dist\"; echo app > \"$2/dist/index.html\"; exit 0; fi\n"
-        b"if [ \"$1\" = \"build\" ] && [ -f dist/index.html ]; then exit 0; fi\n"
+        b"if [ \"$1\" = \"build\" ]; then /bin/mkdir -p dist; echo app > dist/index.html; exit 0; fi\n"
         b"exit 64\n"
     )
     if payload_footer:
