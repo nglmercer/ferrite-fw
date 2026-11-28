@@ -10,7 +10,7 @@ Ferrite release artifacts are single-executable packages built by
 Each matrix job builds `ferrite-cli` in release mode with the `rquickjs` feature,
 copies only the executable into the archive, strips the copy when a platform
 `strip` tool is available, and smoke-tests the exact staged executable with an
-empty `PATH` before archiving it. The output beside every archive is:
+empty `PATH`, including vanilla create/build verification in CI, before archiving it. The output beside every archive is:
 
 - `<name>.SHA256SUMS` for the archive
 - `<name>.metadata.json` with target, size, feature, source-revision, host and

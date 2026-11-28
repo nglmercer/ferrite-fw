@@ -43,29 +43,48 @@ def archive_format(target: str) -> str:
     return "zip" if "windows" in target else "tar.gz"
 
 
-def run_smoke(binary: Path) -> str:
+def run_binary(binary: Path, args: list[str], cwd: Path, env: dict[str, str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(binary), *args],
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def run_smoke(binary: Path, deep: bool = False) -> str:
     env = os.environ.copy()
     env["PATH"] = ""
     with tempfile.TemporaryDirectory(prefix="ferrite-release-smoke-") as temp:
-        result = subprocess.run(
-            [str(binary), "--version"],
-            cwd=temp,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"release smoke failed with exit {result.returncode}: {result.stderr.strip()}"
-        )
-    output = result.stdout.strip().splitlines()
-    if not output or not output[0].startswith("ferrite "):
-        raise RuntimeError(f"release smoke did not print a Ferrite version: {result.stdout!r}")
-    return output[0].removeprefix("ferrite ").strip()
+        temp_path = Path(temp)
+        result = run_binary(binary, ["--version"], temp_path, env, timeout=10)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"release smoke failed with exit {result.returncode}: {result.stderr.strip()}"
+            )
+        output = result.stdout.strip().splitlines()
+        if not output or not output[0].startswith("ferrite "):
+            raise RuntimeError(f"release smoke did not print a Ferrite version: {result.stdout!r}")
+        version = output[0].removeprefix("ferrite ").strip()
+        if deep:
+            app = temp_path / "app"
+            result = run_binary(
+                binary,
+                ["create", str(app), "--framework", "vanilla", "--language", "ts", "--rendering", "client"],
+                temp_path,
+                env,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"release create smoke failed: {result.stderr.strip()}")
+            result = run_binary(binary, ["build"], app, env, timeout=60)
+            if result.returncode != 0 or not (app / "dist" / "index.html").is_file():
+                raise RuntimeError(f"release build smoke failed: {result.stderr.strip()}")
+        return version
 
 
 def reject_appended_payload(binary: Path) -> None:
@@ -135,7 +154,7 @@ def package(args: argparse.Namespace) -> dict:
         shutil.copyfile(source, staged)
         staged.chmod(staged.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         stripped = strip_copy(staged) if args.strip else False
-        smoke_version = run_smoke(staged)
+        smoke_version = run_smoke(staged, deep=args.deep_smoke)
         if smoke_version != version:
             raise RuntimeError(
                 f"binary version mismatch: expected {version}, smoke reported {smoke_version}"
@@ -197,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--features", default="rquickjs", help="comma-separated feature metadata")
     parser.add_argument("--output", type=Path, required=True, help="release output directory")
     parser.add_argument("--strip", action="store_true", help="strip the copied executable when a strip tool exists")
+    parser.add_argument("--deep-smoke", action="store_true", help="also create and build a vanilla app with the staged binary")
     parser.add_argument("--force", action="store_true", help="replace same-named outputs")
     args = parser.parse_args(argv)
     try:

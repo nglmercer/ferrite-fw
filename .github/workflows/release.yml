@@ -63,6 +63,7 @@ jobs:
             --features rquickjs \
             --output release-out \
             --strip \
+            --deep-smoke \
             "${version_args[@]}"
       - name: Upload artifact
         uses: actions/upload-artifact@v4

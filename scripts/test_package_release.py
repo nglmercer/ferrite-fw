@@ -18,7 +18,11 @@ SCRIPT = ROOT / "scripts" / "package_release.py"
 
 def fake_binary(path: Path, payload_footer: bool = False) -> None:
     path.write_bytes(
-        b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ferrite 9.9.9'; exit 0; fi\nexit 64\n"
+        b"#!/bin/sh\n"
+        b"if [ \"$1\" = \"--version\" ]; then echo 'ferrite 9.9.9'; exit 0; fi\n"
+        b"if [ \"$1\" = \"create\" ]; then /bin/mkdir -p \"$2/dist\"; echo app > \"$2/dist/index.html\"; exit 0; fi\n"
+        b"if [ \"$1\" = \"build\" ] && [ -f dist/index.html ]; then exit 0; fi\n"
+        b"exit 64\n"
     )
     if payload_footer:
         path.write_bytes(path.read_bytes() + (b"\0" * 16) + b"FERRITE_PAYLOAD1")
@@ -53,7 +57,7 @@ class PackageReleaseTests(unittest.TestCase):
             fake_binary(binary)
             first = root / "first"
             second = root / "second"
-            result = run_package(binary, "x86_64-unknown-linux-gnu", first)
+            result = run_package(binary, "x86_64-unknown-linux-gnu", first, "--deep-smoke")
             self.assertEqual(result.returncode, 0, result.stderr)
             result = run_package(binary, "x86_64-unknown-linux-gnu", second)
             self.assertEqual(result.returncode, 0, result.stderr)
