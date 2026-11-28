@@ -165,11 +165,15 @@ fn http_request(port: u16, path: &str, method: &str) -> String {
 #[tokio::test]
 async fn ssr_standalone_rejects_static_shell_packaging_before_writing_output() {
     let project = TempProject::new(&[
-        ("index.html", "<main><!--ssr-outlet--></main>"),
+        (
+            "index.html",
+            "<main><!--ssr-outlet--></main><script type=\"module\" src=\"/src/main.js\"></script>",
+        ),
         (
             "src/entry-server.js",
             "export function render() { return '<h1>actual</h1>'; }",
         ),
+        ("src/main.js", "globalThis.clientLoaded = true;"),
     ]);
     let config = standalone_config(&project, None);
     let output = config.out_dir();
