@@ -57,17 +57,17 @@ async fn standalone_build_embeds_scaffold() {
     assert!(assets.contains("include_bytes!"), "{assets}");
     let main = std::fs::read_to_string(scaffold.join("src/main.rs")).expect("main.rs");
     assert!(main.contains("fallback(handler)"), "{main}");
-    assert!(report.standalone_binary.is_none());
+    let binary = report.standalone_binary.expect("embedded binary");
+    assert!(binary.is_file());
 }
 
-/// Compiles the generated scaffold for the host triple and boots the
-/// binary: the single-binary claim, end to end. Slow (real cargo build).
+/// Boots the generated self-contained binary: the single-binary claim,
+/// end to end, without Cargo or a compiler sidecar.
 #[tokio::test]
-#[ignore = "slow: real cargo build + boot of the standalone binary"]
+#[ignore = "boots the standalone binary"]
 async fn standalone_build_compiles_and_serves() {
-    let host = rustc_host_triple();
     let project = TempProject::new(&standalone_files());
-    let config = standalone_config(&project, Some(&host));
+    let config = standalone_config(&project, None);
     let builder = ferrite::Builder::new(config, vec![]);
     let report = builder.build("client").await.unwrap();
     let binary = report.standalone_binary.expect("prebuilt binary");
@@ -130,17 +130,6 @@ async fn standalone_build_cross_compiles_musl() {
         .contains("x86_64-unknown-linux-musl"));
 }
 
-fn rustc_host_triple() -> String {
-    let output = std::process::Command::new("rustc")
-        .arg("-vV")
-        .output()
-        .expect("rustc");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("host: ").map(str::to_string))
-        .expect("host triple")
-}
-
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.local_addr().expect("addr").port()
@@ -196,9 +185,12 @@ async fn ssr_standalone_rejects_static_shell_packaging_before_writing_output() {
         !output.exists(),
         "unsupported packaging must not write output"
     );
-    let error = builder.build_app().await.unwrap_err();
-    assert!(error.to_string().contains("package.ssr_sdk"), "{error}");
-    assert!(!output.exists());
+    let reports = builder.build_app().await.unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(reports[1]
+        .standalone_binary
+        .as_ref()
+        .is_some_and(|path| path.is_file()));
 }
 
 #[test]
@@ -309,8 +301,6 @@ async fn standalone_ssr_profile(backend: &str, streaming: bool) {
         config.runtime.fuel_budget = u64::MAX;
         config.runtime.loop_budget = u64::MAX;
     }
-    config.package.ssr_sdk =
-        Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrite"));
     config.base = "/app/".into();
     config.ssr.routes = Some(vec!["*".into()]);
     let reports = ferrite::Builder::new(config, vec![])
@@ -318,20 +308,15 @@ async fn standalone_ssr_profile(backend: &str, streaming: bool) {
         .await
         .unwrap();
     assert_eq!(reports.len(), 2);
-    let scaffold = reports[0].out_dir.join("standalone");
-    let target = std::env::var_os("FERRITE_STANDALONE_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-    let status = std::process::Command::new("cargo")
-        .args(["build", "--offline", "--manifest-path"])
-        .arg(scaffold.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", &target)
-        .status()
-        .expect("build generated application");
-    assert!(status.success(), "generated SSR application did not build");
-    let built = target
-        .join("debug")
-        .join(format!("ferrite-app{}", std::env::consts::EXE_SUFFIX));
+    let built = reports
+        .iter()
+        .find_map(|report| report.standalone_binary.as_ref())
+        .expect("embedded standalone binary");
+    assert!(built.is_file(), "{}", built.display());
+    assert!(
+        !reports[0].out_dir.join("standalone").exists(),
+        "compiler-free packaging must not require a Cargo scaffold"
+    );
     let binary = project
         .root
         .join(format!("renderer{}", std::env::consts::EXE_SUFFIX));
