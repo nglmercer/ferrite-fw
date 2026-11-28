@@ -507,7 +507,7 @@ def measure(args):
                 metric(metrics, "dev.hmr_update_ms", round_ms(monotonic_ms() - hmr_started))
             finally:
                 websocket.close()
-            invalidation_started = monotonic_ms()
+            invalidation_started = hmr_started
             hmr_timeout = invalidation_started + min(args.timeout * 1000, 10000)
             while monotonic_ms() < hmr_timeout:
                 try:
