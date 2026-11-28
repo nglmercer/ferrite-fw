@@ -494,6 +494,12 @@ pub fn write_executable_payload(
     destination: &Path,
     payload: &EmbeddedPayload,
 ) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(template)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(FerriteError::Build(
+            "standalone runtime template must be an ordinary executable file".into(),
+        ));
+    }
     let template_bytes = std::fs::read(template).map_err(|error| {
         FerriteError::Build(format!(
             "cannot read standalone runtime template {}: {error}",
@@ -501,6 +507,14 @@ pub fn write_executable_payload(
         ))
     })?;
     let bytes = append_payload_image(template_bytes, payload)?;
+    let _publication = crate::ssg::PublicationLock::acquire(destination)?;
+    if std::fs::symlink_metadata(destination)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_file())
+    {
+        return Err(FerriteError::Build(
+            "standalone binary destination must be an ordinary file".into(),
+        ));
+    }
     let staged = tempfile::NamedTempFile::new_in(destination.parent().ok_or_else(|| {
         FerriteError::Build("standalone binary destination has no parent".into())
     })?)?;
@@ -508,7 +522,7 @@ pub fn write_executable_payload(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(template)?.permissions().mode();
+        let mode = metadata.permissions().mode();
         std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(mode))?;
     }
     staged.as_file().sync_all()?;
