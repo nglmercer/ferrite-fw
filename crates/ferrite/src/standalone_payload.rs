@@ -615,6 +615,34 @@ mod tests {
         assert!(decoded.assets.contains_key("/new.txt"));
     }
 
+    #[tokio::test]
+    async fn static_server_public_assets_are_served() {
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "/server/public.txt".to_string(),
+            bytes::Bytes::from_static(b"public"),
+        );
+        let state = EmbeddedState {
+            assets: Arc::new(assets),
+            renderer: None,
+            base: "/".into(),
+            routes: ferrite_config::SsrConfig::default(),
+        };
+        let response = embedded_handler(
+            axum::extract::State(state),
+            axum::http::Method::GET,
+            "/server/public.txt".parse().unwrap(),
+            axum::http::HeaderMap::new(),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"public");
+    }
+
     #[test]
     fn asset_lookup_finds_nested_index() {
         let mut assets = BTreeMap::new();
