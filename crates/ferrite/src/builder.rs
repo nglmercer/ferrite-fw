@@ -86,6 +86,14 @@ impl Builder {
                     )
                 })
                 .transpose()?;
+            if legacy_sdk.is_none() {
+                self.config.ssr.validate_routes()?;
+                crate::package::validate_embedded_ssr_standalone_inputs(
+                    &opts,
+                    &self.config.runtime,
+                    &self.config.base,
+                )?;
+            }
             // Both environments must finish before embedding. Never build a static
             // scaffold first, which would omit or substitute the renderer.
             let mut config = self.config.clone();
@@ -696,6 +704,21 @@ mod standalone_tests {
         assert!(payload.ssr.is_some());
         assert!(payload.assets.contains_key("/index.html"));
         assert!(!out.join(crate::package::SCAFFOLD_DIR).exists());
+    }
+
+    #[cfg(feature = "rquickjs")]
+    #[tokio::test]
+    async fn cross_target_without_template_fails_before_client_output() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = project(root.path());
+        config.package.target = Some("x86_64-unknown-linux-musl".into());
+        let out = config.out_dir();
+        let error = Builder::new(config, vec![]).build_app().await.unwrap_err();
+        assert!(
+            error.to_string().contains("FERRITE_STANDALONE_TEMPLATE"),
+            "{error}"
+        );
+        assert!(!out.exists());
     }
 
     #[cfg(feature = "rquickjs")]

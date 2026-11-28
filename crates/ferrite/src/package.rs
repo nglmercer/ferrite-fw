@@ -540,7 +540,7 @@ fn read_validated_ssr_artifact(out_dir: &Path) -> Result<crate::SsrRendererArtif
     Ok(artifact)
 }
 
-fn validate_embedded_ssr_standalone_inputs(
+pub(crate) fn validate_embedded_ssr_standalone_inputs(
     opts: &StandaloneOptions,
     runtime: &ferrite_config::RuntimeConfig,
     base: &str,
@@ -556,6 +556,11 @@ fn validate_embedded_ssr_standalone_inputs(
         ));
     }
     normalize_standalone_base(base)?;
+    if opts.target.is_some() && std::env::var_os("FERRITE_STANDALONE_TEMPLATE").is_none() {
+        return Err(FerriteError::Build(
+            "cross-target SSR standalone requires FERRITE_STANDALONE_TEMPLATE pointing to a Ferrite executable built for that target; host packaging does not use --target".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -571,11 +576,6 @@ pub fn write_ssr_standalone_embedded_with_routes(
     routes.validate_routes()?;
     validate_embedded_ssr_standalone_inputs(opts, runtime, base)?;
     let base = normalize_standalone_base(base)?;
-    if opts.target.is_some() && std::env::var_os("FERRITE_STANDALONE_TEMPLATE").is_none() {
-        return Err(FerriteError::Build(
-            "cross-target SSR standalone requires FERRITE_STANDALONE_TEMPLATE pointing to a Ferrite executable built for that target; host packaging does not use --target".into(),
-        ));
-    }
     let artifact = read_validated_ssr_artifact(out_dir)?;
     let artifact_bytes = serde_json::to_vec(&artifact).map_err(FerriteError::Json)?;
     let mut embedded_runtime = runtime.clone();
