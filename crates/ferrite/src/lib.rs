@@ -78,6 +78,7 @@ mod loader;
 mod report;
 mod ssg;
 mod ssr_dev;
+pub mod standalone_payload;
 pub use ssg::{prerender, PrerenderReport, PrerenderedRoute};
 
 pub use api::{build, create_builder, create_server, preview, Config};
