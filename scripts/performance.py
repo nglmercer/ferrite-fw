@@ -362,13 +362,14 @@ def measure_ssr_concurrency(port, total, workers):
     wall_ms = monotonic_ms() - started
     latencies = [value for latencies, _ in results for value in latencies]
     errors = [error for _, errors in results for error in errors]
+    successful = total - len(errors)
     return {
         "requests": total,
         "workers": workers,
-        "successful": total - len(errors),
+        "successful": successful,
         "errors": len(errors),
         "wall_ms": round_ms(wall_ms),
-        "throughput_rps": round(total / max(wall_ms / 1000.0, 0.000001), 3),
+        "throughput_rps": round(successful / max(wall_ms / 1000.0, 0.000001), 3),
         "mean_ms": round_ms(statistics.fmean(latencies)) if latencies else None,
         "p95_ms": round_ms(percentile(latencies, 0.95)) if latencies else None,
         "max_ms": round_ms(max(latencies)) if latencies else None,

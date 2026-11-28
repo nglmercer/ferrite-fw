@@ -32,6 +32,9 @@
     "preview.startup_ms": {
       "maximum": 2000
     },
+    "ssr.errors": {
+      "maximum": 0
+    },
     "ssr.p95_ms": {
       "maximum": 500
     },
