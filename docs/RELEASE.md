@@ -3,7 +3,7 @@
 Ferrite release artifacts are single-executable packages built by
 `.github/workflows/release.yml` for:
 
-- `x86_64-unknown-linux-musl` (statically linked tar.gz)
+- `x86_64-unknown-linux-gnu` (tar.gz)
 - `x86_64-pc-windows-msvc` (zip)
 - `aarch64-apple-darwin` (tar.gz)
 
@@ -35,6 +35,8 @@ python scripts/package_release.py \
 ```
 
 The archive is deterministic for unchanged input bytes, so rebuilds can compare
-artifact digests directly. The Linux x86_64 artifact is a statically linked musl
-executable; additional architecture matrices are separate certification work, not
-implied by this packaging path.
+artifact digests directly. Linux GNU binaries are dynamically linked against the
+platform C runtime. A statically linked musl binary was validated locally, but is
+not published yet because compile-time musl detection can misclassify the host
+libc during package installation on glibc systems; fixing that host-detection
+semantics is separate release-certification work.
