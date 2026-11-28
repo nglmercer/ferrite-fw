@@ -124,6 +124,16 @@ fn timer_delay_ms(delay: Option<f64>, minimum: f64) -> u64 {
     }
 }
 
+fn next_interval_due(scheduled: Instant, period: u64, now: Instant) -> Instant {
+    let period = Duration::from_millis(period);
+    let next = scheduled + period;
+    if next < now {
+        now + period
+    } else {
+        next
+    }
+}
+
 impl Job {
     fn payload_bytes(&self) -> usize {
         fn graph_bytes(graph: &CompiledModuleGraph) -> usize {
@@ -1101,7 +1111,7 @@ if (typeof globalThis.__ferriteStreamBytes === 'undefined') {
                     timers.timers.insert(
                         id,
                         Timer {
-                            due: Instant::now() + Duration::from_millis(period),
+                            due: next_interval_due(timer.due, period, Instant::now()),
                             callback: timer.callback,
                             interval: Some(period),
                         },
@@ -1307,6 +1317,23 @@ fn worker_loop(rx: mpsc::Receiver<Request>, shutdown: Arc<AtomicBool>) {
 mod tests {
     use super::*;
     use crate::{CompiledModule, JsRuntime};
+
+    #[test]
+    fn quickjs_interval_schedule_preserves_cadence_without_repeating_missed_ticks() {
+        let start = Instant::now();
+        assert_eq!(
+            next_interval_due(start, 10, start + Duration::from_millis(5)),
+            start + Duration::from_millis(10)
+        );
+        assert_eq!(
+            next_interval_due(start, 10, start + Duration::from_millis(10)),
+            start + Duration::from_millis(10)
+        );
+        assert_eq!(
+            next_interval_due(start, 10, start + Duration::from_millis(11)),
+            start + Duration::from_millis(21)
+        );
+    }
 
     fn graph(code: &str) -> CompiledModuleGraph {
         CompiledModuleGraph {
