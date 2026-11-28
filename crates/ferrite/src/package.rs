@@ -478,7 +478,10 @@ fn cargo_build(dir: &Path, target: &str, cargo: Option<&Path>) -> Result<PathBuf
     Ok(binary)
 }
 
-fn validate_standalone_base(base: &str) -> Result<()> {
+fn normalize_standalone_base(base: &str) -> Result<String> {
+    if base.is_empty() || matches!(base, "." | "./") {
+        return Ok("/".into());
+    }
     if !base.starts_with('/')
         || base.contains(['?', '#'])
         || base.split('/').any(|part| matches!(part, "." | ".."))
@@ -487,7 +490,7 @@ fn validate_standalone_base(base: &str) -> Result<()> {
             "standalone base must be an absolute URL path without traversal/query/fragment".into(),
         ));
     }
-    Ok(())
+    Ok(base.to_string())
 }
 
 /// Write the standalone scaffold into `out_dir`, embedding output files and
@@ -502,7 +505,7 @@ pub fn write_standalone_with_base(
     opts: &StandaloneOptions,
     base: &str,
 ) -> Result<StandaloneReport> {
-    validate_standalone_base(base)?;
+    let base = normalize_standalone_base(base)?;
     if out_dir.join("server/manifest.json").is_file()
         || out_dir
             .join("server")
@@ -513,7 +516,7 @@ pub fn write_standalone_with_base(
     }
     let mut report = write_standalone_scaffold(out_dir, opts, None)?;
     if opts.embed_assets {
-        let (binary, _, _) = write_embedded_binary(out_dir, base, None)?;
+        let (binary, _, _) = write_embedded_binary(out_dir, &base, None)?;
         if report.binary.is_none() {
             report.binary = Some(binary);
         }
@@ -553,15 +556,7 @@ fn validate_embedded_ssr_standalone_inputs(
             "SSR standalone requires the rquickjs runtime (or auto) without native addons".into(),
         ));
     }
-    if !base.starts_with('/')
-        || base.contains(['?', '#'])
-        || base.split('/').any(|part| matches!(part, "." | ".."))
-    {
-        return Err(FerriteError::Build(
-            "SSR standalone base must be an absolute URL path without traversal/query/fragment"
-                .into(),
-        ));
-    }
+    normalize_standalone_base(base)?;
     Ok(())
 }
 
@@ -576,6 +571,7 @@ pub fn write_ssr_standalone_embedded_with_routes(
 ) -> Result<StandaloneReport> {
     routes.validate_routes()?;
     validate_embedded_ssr_standalone_inputs(opts, runtime, base)?;
+    let base = normalize_standalone_base(base)?;
     if opts.target.is_some() && std::env::var_os("FERRITE_STANDALONE_TEMPLATE").is_none() {
         return Err(FerriteError::Build(
             "cross-target SSR standalone requires FERRITE_STANDALONE_TEMPLATE pointing to a Ferrite executable built for that target; host packaging does not use --target".into(),
@@ -587,7 +583,7 @@ pub fn write_ssr_standalone_embedded_with_routes(
     embedded_runtime.backend = "rquickjs".into();
     let (binary, files, bytes) = write_embedded_binary(
         out_dir,
-        base,
+        &base,
         Some(crate::standalone_payload::EmbeddedSsr {
             artifact: artifact_bytes,
             runtime: embedded_runtime,
@@ -1342,6 +1338,19 @@ mod tests {
         // Second run refreshes gzips instead of stacking stale ones.
         let report = write_standalone(&dir, &options()).unwrap();
         assert_eq!(report.files, 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn relative_static_base_is_embedded_as_root() {
+        let dir = dist_fixture();
+        let report = write_standalone_with_base(&dir, &options(), "./").unwrap();
+        let binary = report.binary.expect("embedded runtime binary");
+        let payload =
+            crate::standalone_payload::decode_executable_payload(&std::fs::read(binary).unwrap())
+                .unwrap()
+                .expect("embedded payload");
+        assert_eq!(payload.base, "/");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
