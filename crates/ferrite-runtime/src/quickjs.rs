@@ -112,6 +112,28 @@ fn js_value_bytes(value: &JsValue) -> usize {
     }
 }
 
+fn timer_delay_ms(delay: Option<f64>, minimum: f64) -> u64 {
+    let maximum = 2_147_483_647.0;
+    let delay = delay.unwrap_or(0.0);
+    if delay.is_nan() || delay <= minimum {
+        minimum as u64
+    } else if delay.is_infinite() || delay >= maximum {
+        maximum as u64
+    } else {
+        delay as u64
+    }
+}
+
+fn next_interval_due(scheduled: Instant, period: u64, now: Instant) -> Instant {
+    let period = Duration::from_millis(period);
+    let next = scheduled + period;
+    if next < now {
+        now + period
+    } else {
+        next
+    }
+}
+
 impl Job {
     fn payload_bytes(&self) -> usize {
         fn graph_bytes(graph: &CompiledModuleGraph) -> usize {
@@ -697,11 +719,14 @@ impl Loader for GraphLoader {
 struct TimerState {
     next_id: u64,
     timers: std::collections::BTreeMap<u64, Timer>,
+    running: std::collections::BTreeSet<u64>,
+    cleared: std::collections::BTreeSet<u64>,
 }
 
 struct Timer {
     due: Instant,
     callback: Persistent<rquickjs::Function<'static>>,
+    interval: Option<u64>,
 }
 
 struct Engine {
@@ -741,6 +766,8 @@ impl Engine {
         let timers = Rc::new(RefCell::new(TimerState {
             next_id: 1,
             timers: std::collections::BTreeMap::new(),
+            running: std::collections::BTreeSet::new(),
+            cleared: std::collections::BTreeSet::new(),
         }));
         context
             .with(|ctx| {
@@ -749,20 +776,38 @@ impl Engine {
                     let mut timers = set_timers.borrow_mut();
                     let id = timers.next_id;
                     timers.next_id += 1;
-                    let delay = delay.unwrap_or(0.0).clamp(0.0, 2_147_483_647.0);
-                    let due = Instant::now() + Duration::from_millis(delay as u64);
+                    let delay = timer_delay_ms(delay, 0.0);
+                    let due = Instant::now() + Duration::from_millis(delay);
                     let callback_ctx = callback.ctx().clone();
                     let callback = Persistent::save(&callback_ctx, callback);
-                    timers.timers.insert(id, Timer { due, callback });
+                    timers.timers.insert(id, Timer { due, callback, interval: None });
+                    id
+                })?;
+                let set_interval_timers = timers.clone();
+                let set_interval = Function::new(ctx.clone(), move |callback: Function, delay: Option<f64>| {
+                    let mut timers = set_interval_timers.borrow_mut();
+                    let id = timers.next_id;
+                    timers.next_id += 1;
+                    let delay = timer_delay_ms(delay, 1.0);
+                    let due = Instant::now() + Duration::from_millis(delay);
+                    let callback_ctx = callback.ctx().clone();
+                    let callback = Persistent::save(&callback_ctx, callback);
+                    timers.timers.insert(id, Timer { due, callback, interval: Some(delay) });
                     id
                 })?;
                 let clear_timers = timers.clone();
                 let clear_timeout = Function::new(ctx.clone(), move |id: Option<f64>| {
                     if let Some(id) = id {
-                        clear_timers.borrow_mut().timers.remove(&(id as u64));
+                        let id = id as u64;
+                        let mut timers = clear_timers.borrow_mut();
+                        timers.timers.remove(&id);
+                        if timers.running.contains(&id) {
+                            timers.cleared.insert(id);
+                        }
                     }
                 })?;
                 ctx.globals().set("__ferriteSetTimeout", set_timeout)?;
+                ctx.globals().set("__ferriteSetInterval", set_interval)?;
                 ctx.globals().set("__ferriteClearTimeout", clear_timeout)?;
                 ctx.eval::<(), _>(
                     r#"
@@ -770,11 +815,14 @@ if (typeof console === 'undefined') globalThis.console = {log(){},info(){},warn(
 if (typeof setTimeout === 'undefined') {
   globalThis.setTimeout = function setTimeout(callback, delay, ...args) {
     if (typeof callback !== 'function') throw new TypeError('setTimeout callback must be a function');
-    return globalThis.__ferriteSetTimeout(function ferriteTimer() { callback(...args); }, delay);
+    return globalThis.__ferriteSetTimeout(function ferriteTimer() { callback(...args); }, Number(delay));
   };
   globalThis.clearTimeout = function clearTimeout(id) { globalThis.__ferriteClearTimeout(id); };
-  globalThis.setInterval = function setInterval() { throw new TypeError('setInterval is unsupported in the SSR runtime'); };
-  globalThis.clearInterval = function clearInterval() {};
+  globalThis.setInterval = function setInterval(callback, delay, ...args) {
+    if (typeof callback !== 'function') throw new TypeError('setInterval callback must be a function');
+    return globalThis.__ferriteSetInterval(function ferriteInterval() { callback(...args); }, Number(delay));
+  };
+  globalThis.clearInterval = function clearInterval(id) { globalThis.__ferriteClearTimeout(id); };
 }
 if (typeof TextEncoder === 'undefined') {
   class FerriteTextEncoder {
@@ -1020,6 +1068,7 @@ if (typeof globalThis.__ferriteStreamBytes === 'undefined') {
         control: &ExecutionControl,
         interleave_timers: bool,
     ) -> std::result::Result<(), String> {
+        let mut ran_intervals = std::collections::BTreeSet::new();
         loop {
             self.check_control()?;
             while ctx.execute_pending_job() {
@@ -1030,6 +1079,7 @@ if (typeof globalThis.__ferriteStreamBytes === 'undefined') {
                 .borrow()
                 .timers
                 .iter()
+                .filter(|(id, _)| !ran_intervals.contains(*id))
                 .map(|(id, timer)| (*id, timer.due))
                 .min_by_key(|(_, due)| *due);
             let Some((id, due)) = next else {
@@ -1039,23 +1089,49 @@ if (typeof globalThis.__ferriteStreamBytes === 'undefined') {
                 return Ok(());
             }
             let timer = self.timers.borrow_mut().timers.remove(&id).unwrap();
-            let callback = timer
-                .callback
-                .restore(ctx)
-                .map_err(|error| format!("rquickjs timer restore failed: {error:?}"))?;
-            let result: std::result::Result<Value, _> = callback.call(());
-            if let Err(error) = result {
-                return Err(format!(
-                    "rquickjs timer failed: {}",
-                    explain_error(ctx, error, control)
-                ));
+            self.timers.borrow_mut().running.insert(id);
+            let callback_error = match timer.callback.clone().restore(ctx) {
+                Err(error) => Some(format!("rquickjs timer restore failed: {error:?}")),
+                Ok(callback) => {
+                    let result: std::result::Result<Value, _> = callback.call(());
+                    result.err().map(|error| {
+                        format!(
+                            "rquickjs timer failed: {}",
+                            explain_error(ctx, error, control)
+                        )
+                    })
+                }
+            };
+            let is_interval = timer.interval.is_some();
+            let mut timers = self.timers.borrow_mut();
+            timers.running.remove(&id);
+            let cleared = timers.cleared.remove(&id);
+            if callback_error.is_none() && !cleared {
+                if let Some(period) = timer.interval {
+                    timers.timers.insert(
+                        id,
+                        Timer {
+                            due: next_interval_due(timer.due, period, Instant::now()),
+                            callback: timer.callback,
+                            interval: Some(period),
+                        },
+                    );
+                }
+            }
+            drop(timers);
+            if let Some(error) = callback_error {
+                return Err(error);
+            }
+            if is_interval {
+                ran_intervals.insert(id);
             }
             while ctx.execute_pending_job() {
                 self.check_control()?;
             }
             // Streaming reads interleave one timer turn with chunk delivery.
-            // Non-streaming invocation drains the ready timer cascade, matching
-            // the event-loop progress that would occur before a later render.
+            // Non-streaming invocation drains chained one-shot timers, matching
+            // event-loop progress before a later render, without letting one
+            // continuously due interval monopolize that invocation.
             if interleave_timers {
                 return Ok(());
             }
@@ -1241,6 +1317,23 @@ fn worker_loop(rx: mpsc::Receiver<Request>, shutdown: Arc<AtomicBool>) {
 mod tests {
     use super::*;
     use crate::{CompiledModule, JsRuntime};
+
+    #[test]
+    fn quickjs_interval_schedule_preserves_cadence_without_repeating_missed_ticks() {
+        let start = Instant::now();
+        assert_eq!(
+            next_interval_due(start, 10, start + Duration::from_millis(5)),
+            start + Duration::from_millis(10)
+        );
+        assert_eq!(
+            next_interval_due(start, 10, start + Duration::from_millis(10)),
+            start + Duration::from_millis(10)
+        );
+        assert_eq!(
+            next_interval_due(start, 10, start + Duration::from_millis(11)),
+            start + Duration::from_millis(21)
+        );
+    }
 
     fn graph(code: &str) -> CompiledModuleGraph {
         CompiledModuleGraph {
@@ -1492,6 +1585,35 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(result, JsValue::String(value) if value == "ready"));
+    }
+
+    #[tokio::test]
+    async fn quickjs_intervals_repeat_and_support_cancellation() {
+        let runtime = QuickJsRuntime::with_defaults();
+        let result = runtime
+            .invoke_module_graph(
+                graph(
+                    r#"export async function render() {
+                  return await new Promise((resolve, reject) => {
+                    let count = 0;
+                    const id = setInterval(() => {
+                      count += 1;
+                      if (count === 3) { clearInterval(id); resolve(count); }
+                    }, "1");
+                    setTimeout(() => reject(new Error('interval did not repeat')), 100);
+                  });
+                }"#,
+                ),
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, JsValue::Number(value) if value == 3.0));
     }
 
     #[tokio::test]
