@@ -77,6 +77,9 @@ def plan(profile):
         commands.append(exact("ferrite-test", "generated_apps", "chromium_react_offline_fixture_dev_refresh_preserves_state", "rquickjs"))
         commands.append(exact("ferrite-test", "generated_apps", "chromium_react_offline_fixture_build_and_preview", "rquickjs"))
         commands.append(exact("ferrite-test", "generated_apps", "chromium_react_offline_fixture_ssr_build_and_preview", "rquickjs"))
+        commands.append(exact("ferrite-test", "generated_apps", "chromium_react_offline_fixture_streaming_ssr_build_and_preview", "rquickjs"))
+        commands.append(exact("ferrite-test", "generated_apps", "chromium_vue_embedded_offline_fixture_streaming_ssr_build_and_preview", "rquickjs"))
+        commands.append(exact("ferrite-test", "generated_apps", "chromium_svelte_embedded_offline_fixture_streamed_output_ssr_build_and_preview", "rquickjs"))
         commands.append(exact("ferrite-test", "production_closure", "chromium_worker_query_production_execution", "rquickjs"))
         commands.append(exact("ferrite-test", "production_closure", "chromium_wasm_query_production_execution", "rquickjs"))
         for name in (
