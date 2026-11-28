@@ -162,16 +162,6 @@ fn standalone_runtime_template() -> Result<PathBuf> {
             "cannot locate the current Ferrite executable for standalone packaging: {error}"
         ))
     })?;
-    if current
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "ferrite")
-    {
-        return Ok(current);
-    }
-    if let Some(path) = std::env::var_os("FERRITE_CLI_PATH") {
-        return Ok(PathBuf::from(path));
-    }
     Ok(current)
 }
 

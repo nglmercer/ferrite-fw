@@ -192,6 +192,7 @@ def run(args):
         metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"], cwd=ROOT, env=env))
         executable = "ferrite.exe" if os.name == "nt" else "ferrite"
         env["FERRITE_CLI_PATH"] = str(Path(metadata["target_directory"]) / "debug" / executable)
+        env.setdefault("FERRITE_STANDALONE_TEMPLATE", env["FERRITE_CLI_PATH"])
         if any("--release" in command for command in commands if command[:2] == ["cargo", "build"] and "ferrite-cli" in command):
             env["FERRITE_RELEASE_CLI_PATH"] = str(Path(metadata["target_directory"]) / "release" / executable)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
