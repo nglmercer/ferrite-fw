@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "description": "Release-binary smoke budgets for the deterministic scripts/performance.py fixture. They are regression ceilings/floors with host headroom, not latency goals or cross-platform certification.",
+  "metrics": {
+    "build.cold_ms": {
+      "maximum": 2000
+    },
+    "build.warm_max_rss_mib": {
+      "maximum": 512
+    },
+    "build.warm_ms": {
+      "maximum": 2000
+    },
+    "cli.startup_warm_median_ms": {
+      "maximum": 250
+    },
+    "dev.hmr_invalidation_ms": {
+      "maximum": 1000
+    },
+    "dev.hmr_update_ms": {
+      "maximum": 1000
+    },
+    "dev.max_rss_mib": {
+      "maximum": 512
+    },
+    "dev.startup_ms": {
+      "maximum": 2000
+    },
+    "preview.max_rss_mib": {
+      "maximum": 512
+    },
+    "preview.startup_ms": {
+      "maximum": 2000
+    },
+    "ssr.errors": {
+      "maximum": 0
+    },
+    "ssr.p95_ms": {
+      "maximum": 500
+    },
+    "ssr.streaming_max_rss_mib": {
+      "maximum": 512
+    },
+    "ssr.throughput_rps": {
+      "minimum": 20
+    },
+    "transform.warm_max_rss_mib": {
+      "maximum": 512
+    },
+    "transform.warm_median_ms": {
+      "maximum": 250
+    }
+  }
+}

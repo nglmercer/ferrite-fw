@@ -57,6 +57,16 @@ class AcceptanceEvidenceTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["gates"][0]["status"], "interrupted")
 
+    def test_performance_profile_builds_release_cli_and_enforces_budgets(self):
+        commands = acceptance.plan("performance", Path("/tmp/report-performance.json"))
+        self.assertEqual(len(commands), 2)
+        self.assertIn("--release", commands[0])
+        self.assertIn("ferrite-cli", commands[0])
+        self.assertEqual(commands[1][1], "scripts/performance.py")
+        self.assertIn("--budgets", commands[1])
+        self.assertIn("performance-budgets.json", commands[1][commands[1].index("--budgets") + 1])
+        self.assertEqual(commands[1][-1], "/tmp/report-performance.json")
+
 
 if __name__ == "__main__":
     unittest.main()
