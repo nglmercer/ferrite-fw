@@ -126,17 +126,6 @@ pub fn collect_assets(out_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
                 }
                 stack.push(path);
             } else if kind.is_file() {
-                if path.parent() == Some(out_dir)
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name == embedded_binary_name()
-                                || name.starts_with(&format!("{APP_NAME}-"))
-                        })
-                {
-                    continue;
-                }
                 let rel = path.strip_prefix(out_dir).map_err(|error| {
                     FerriteError::Build(format!("cannot relativize {}: {error}", path.display()))
                 })?;
@@ -165,8 +154,31 @@ fn standalone_runtime_template() -> Result<PathBuf> {
     Ok(current)
 }
 
+fn standalone_binary_dir(out_dir: &Path) -> PathBuf {
+    let output_name = out_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("dist");
+    out_dir
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(format!("{output_name}-standalone"))
+}
+
+fn prepare_standalone_binary_dir(out_dir: &Path) -> Result<PathBuf> {
+    let dir = standalone_binary_dir(out_dir);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(FerriteError::Build(format!(
+            "standalone binary directory must not be a symlink: {}",
+            dir.display()
+        )));
+    }
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 fn embedded_binary_path(out_dir: &Path) -> PathBuf {
-    out_dir.join(embedded_binary_name())
+    standalone_binary_dir(out_dir).join(embedded_binary_name())
 }
 
 fn write_embedded_binary(
@@ -191,6 +203,7 @@ fn write_embedded_binary(
         bytes += ssr.artifact.len() as u64;
     }
     let files = embedded_assets.len() + usize::from(ssr.is_some());
+    prepare_standalone_binary_dir(out_dir)?;
     let destination = embedded_binary_path(out_dir);
     crate::standalone_payload::write_executable_payload(
         &standalone_runtime_template()?,
@@ -909,7 +922,7 @@ fn write_standalone_staged(
                 .file_name()
                 .map(|name| format!("{APP_NAME}-{target}-{}", name.to_string_lossy()))
                 .unwrap_or_else(|| format!("{APP_NAME}-{target}"));
-            let dest = out_dir.join(file);
+            let dest = prepare_standalone_binary_dir(out_dir)?.join(file);
             publish_binary(&built, &dest)?;
             Some(dest)
         }
@@ -1301,10 +1314,17 @@ mod tests {
     #[test]
     fn scaffold_embeds_and_reports() {
         let dir = dist_fixture();
+        std::fs::write(dir.join("ferrite-app-logo.svg"), "<svg/>").unwrap();
+        std::fs::write(dir.join(APP_NAME), "public asset, not a generated binary").unwrap();
         let report = write_standalone(&dir, &options()).unwrap();
-        assert_eq!(report.files, 2);
+        assert_eq!(report.files, 4);
         let binary = report.binary.expect("embedded runtime binary");
         assert!(binary.is_file());
+        assert!(!binary.starts_with(&dir));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(APP_NAME)).unwrap(),
+            "public asset, not a generated binary"
+        );
         let payload =
             crate::standalone_payload::decode_executable_payload(&std::fs::read(binary).unwrap())
                 .unwrap()
@@ -1321,7 +1341,7 @@ mod tests {
         assert!(report.dir.join("Dockerfile").is_file());
         // Second run refreshes gzips instead of stacking stale ones.
         let report = write_standalone(&dir, &options()).unwrap();
-        assert_eq!(report.files, 2);
+        assert_eq!(report.files, 4);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
