@@ -43,10 +43,13 @@ jobs:
         run: cargo build --locked --release --package ferrite-cli --features rquickjs --target "${{ matrix.target }}"
       - name: Package smoke-tested artifact
         shell: bash
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           version_args=()
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            version_args+=(--version "${GITHUB_REF_NAME#v}")
+          if [[ "$RELEASE_REF" == refs/tags/v* ]]; then
+            version_args+=(--version "${RELEASE_TAG#v}")
           fi
           python scripts/package_release.py \
             --binary "target/${{ matrix.target }}/release/${{ matrix.binary }}" \
@@ -85,9 +88,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release upload "${{ github.ref_name }}" release-files/* --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-files/* --clobber
           else
-            gh release create "${{ github.ref_name }}" release-files/* --title "${{ github.ref_name }}" --generate-notes
+            gh release create "$RELEASE_TAG" release-files/* --title "$RELEASE_TAG" --generate-notes
           fi
