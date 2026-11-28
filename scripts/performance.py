@@ -189,7 +189,6 @@ class ServerProcess:
             cwd=cwd,
             stdout=self._stream,
             stderr=subprocess.STDOUT,
-            start_new_session=os.name != "nt",
         )
         self.monitor = RssMonitor(self.process.pid)
 
