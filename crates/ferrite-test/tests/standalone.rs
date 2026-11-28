@@ -175,7 +175,8 @@ async fn ssr_standalone_rejects_static_shell_packaging_before_writing_output() {
         ),
         ("src/main.js", "globalThis.clientLoaded = true;"),
     ]);
-    let config = standalone_config(&project, None);
+    let mut config = standalone_config(&project, None);
+    config.runtime.backend = "rquickjs".into();
     let output = config.out_dir();
     let builder = ferrite::Builder::new(config, Vec::new());
     let error = builder.build("ssr").await.unwrap_err();

@@ -550,10 +550,9 @@ fn validate_embedded_ssr_standalone_inputs(
             "SSR standalone requires embed_assets = true".into(),
         ));
     }
-    if !matches!(runtime.backend.as_str(), "auto" | "rquickjs") || !runtime.native_allow.is_empty()
-    {
+    if runtime.backend != "rquickjs" || !runtime.native_allow.is_empty() {
         return Err(FerriteError::Build(
-            "SSR standalone requires the rquickjs runtime (or auto) without native addons".into(),
+            "SSR standalone requires the explicit rquickjs runtime without native addons".into(),
         ));
     }
     normalize_standalone_base(base)?;
