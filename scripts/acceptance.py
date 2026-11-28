@@ -188,9 +188,10 @@ def run(args):
     if any(command[:2] == ["cargo", "build"] and "ferrite-cli" in command for command in commands):
         # Respect Cargo's target directory when locating the freshly built CLI.
         metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"], cwd=ROOT, env=env))
-        release = any("--release" in command for command in commands if command[:2] == ["cargo", "build"] and "ferrite-cli" in command)
-        profile_dir = "release" if release else "debug"
-        env["FERRITE_CLI_PATH"] = str(Path(metadata["target_directory"]) / profile_dir / ("ferrite.exe" if os.name == "nt" else "ferrite"))
+        executable = "ferrite.exe" if os.name == "nt" else "ferrite"
+        env["FERRITE_CLI_PATH"] = str(Path(metadata["target_directory"]) / "debug" / executable)
+        if any("--release" in command for command in commands if command[:2] == ["cargo", "build"] and "ferrite-cli" in command):
+            env["FERRITE_RELEASE_CLI_PATH"] = str(Path(metadata["target_directory"]) / "release" / executable)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     report = {"schema": 1, "profile": args.profile, "revision": revision, "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)), "platform": platform.platform(), "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "status": "running", "gates": []}
     report["environment"] = environment_evidence(env)

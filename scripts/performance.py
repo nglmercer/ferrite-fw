@@ -574,7 +574,7 @@ def hardware_metadata(cli, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cli", default=os.environ.get("FERRITE_CLI_PATH", str(ROOT / "target/debug/ferrite")))
+    parser.add_argument("--cli", default=os.environ.get("FERRITE_RELEASE_CLI_PATH") or os.environ.get("FERRITE_CLI_PATH", str(ROOT / "target/debug/ferrite")))
     parser.add_argument("--report", type=Path, default=ROOT / ".ferrite/performance/report.json")
     parser.add_argument("--budgets", type=Path, default=ROOT / "scripts/performance-budgets.json")
     parser.add_argument("--no-enforce", action="store_true")
