@@ -359,9 +359,9 @@ fn build_state(payload: EmbeddedPayload) -> Result<EmbeddedState> {
     let mut renderer = None;
     let mut routes = ferrite_config::SsrConfig::default();
     if let Some(ssr) = ssr {
-        if ssr.runtime.backend != "rquickjs" {
+        if !matches!(ssr.runtime.backend.as_str(), "auto" | "rquickjs") {
             return Err(FerriteError::Build(
-                "embedded standalone renderer requires runtime.backend = rquickjs".into(),
+                "embedded standalone renderer requires runtime.backend auto or rquickjs".into(),
             ));
         }
         routes = ssr.routes;
