@@ -499,9 +499,11 @@ pub fn write_standalone_with_base(
         return Err(unsupported_ssr_standalone());
     }
     let mut report = write_standalone_scaffold(out_dir, opts, None)?;
-    let (binary, _, _) = write_embedded_binary(out_dir, base, None)?;
-    if report.binary.is_none() {
-        report.binary = Some(binary);
+    if opts.embed_assets {
+        let (binary, _, _) = write_embedded_binary(out_dir, base, None)?;
+        if report.binary.is_none() {
+            report.binary = Some(binary);
+        }
     }
     Ok(report)
 }
