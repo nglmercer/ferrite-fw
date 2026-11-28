@@ -181,6 +181,7 @@ fn embedded_binary_path(out_dir: &Path) -> PathBuf {
 
 fn write_embedded_binary(
     out_dir: &Path,
+    base: &str,
     ssr: Option<crate::standalone_payload::EmbeddedSsr>,
 ) -> Result<(PathBuf, usize, u64)> {
     let assets = collect_assets(out_dir)?;
@@ -207,6 +208,7 @@ fn write_embedded_binary(
         &crate::standalone_payload::EmbeddedPayload {
             assets: embedded_assets,
             ssr,
+            base: base.to_string(),
         },
     )?;
     Ok((destination, files, bytes))
@@ -473,9 +475,31 @@ fn cargo_build(dir: &Path, target: &str, cargo: Option<&Path>) -> Result<PathBuf
     Ok(binary)
 }
 
+fn validate_standalone_base(base: &str) -> Result<()> {
+    if !base.starts_with('/')
+        || base.contains(['?', '#'])
+        || base.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err(FerriteError::Build(
+            "standalone base must be an absolute URL path without traversal/query/fragment".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Write the standalone scaffold into `out_dir`, embedding output files and
 /// optionally cross-compiling for `opts.target` (§51–§54).
 pub fn write_standalone(out_dir: &Path, opts: &StandaloneOptions) -> Result<StandaloneReport> {
+    write_standalone_with_base(out_dir, opts, "/")
+}
+
+/// Write static standalone output serving the configured URL base.
+pub fn write_standalone_with_base(
+    out_dir: &Path,
+    opts: &StandaloneOptions,
+    base: &str,
+) -> Result<StandaloneReport> {
+    validate_standalone_base(base)?;
     if out_dir.join("server/manifest.json").is_file()
         || out_dir
             .join("server")
@@ -485,7 +509,7 @@ pub fn write_standalone(out_dir: &Path, opts: &StandaloneOptions) -> Result<Stan
         return Err(unsupported_ssr_standalone());
     }
     let mut report = write_standalone_scaffold(out_dir, opts, None)?;
-    let (binary, _, _) = write_embedded_binary(out_dir, None)?;
+    let (binary, _, _) = write_embedded_binary(out_dir, base, None)?;
     if report.binary.is_none() {
         report.binary = Some(binary);
     }
@@ -555,11 +579,11 @@ pub fn write_ssr_standalone_embedded_with_routes(
     let artifact_bytes = serde_json::to_vec(&artifact).map_err(FerriteError::Json)?;
     let (binary, files, bytes) = write_embedded_binary(
         out_dir,
+        base,
         Some(crate::standalone_payload::EmbeddedSsr {
             artifact: artifact_bytes,
             runtime: runtime.clone(),
             routes: routes.clone(),
-            base: base.to_string(),
         }),
     )?;
     Ok(StandaloneReport {

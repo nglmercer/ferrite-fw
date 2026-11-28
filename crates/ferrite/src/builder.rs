@@ -398,14 +398,14 @@ impl Builder {
                 cargo: None,
             };
             let out = out_dir.clone();
-            let report =
-                tokio::task::spawn_blocking(move || crate::package::write_standalone(&out, &opts))
-                    .await
-                    .map_err(|error| {
-                        ferrite_core::FerriteError::Build(format!(
-                            "standalone packaging failed: {error}"
-                        ))
-                    })??;
+            let base = config.base.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::package::write_standalone_with_base(&out, &opts, &base)
+            })
+            .await
+            .map_err(|error| {
+                ferrite_core::FerriteError::Build(format!("standalone packaging failed: {error}"))
+            })??;
             tracing::info!(
                 "standalone: {} files ({} bytes, {} embedded) → {}",
                 report.files,

@@ -26,8 +26,6 @@ pub struct EmbeddedSsr {
     pub runtime: ferrite_config::RuntimeConfig,
     /// SSR route selection.
     pub routes: ferrite_config::SsrConfig,
-    /// URL base path.
-    pub base: String,
 }
 
 /// Complete application payload embedded after the executable image.
@@ -37,6 +35,8 @@ pub struct EmbeddedPayload {
     pub assets: BTreeMap<String, Vec<u8>>,
     /// SSR renderer and configuration, when this is an SSR application.
     pub ssr: Option<EmbeddedSsr>,
+    /// URL base path served by this payload.
+    pub base: String,
 }
 
 fn write_u32(out: &mut Vec<u8>, value: u32) {
@@ -129,6 +129,7 @@ pub fn encode_payload(payload: &EmbeddedPayload) -> Result<Vec<u8>> {
         write_text(&mut raw, path);
         write_bytes(&mut raw, bytes);
     }
+    write_text(&mut raw, &payload.base);
     if let Some(ssr) = &payload.ssr {
         raw.push(1);
         write_bytes(&mut raw, &ssr.artifact);
@@ -140,7 +141,6 @@ pub fn encode_payload(payload: &EmbeddedPayload) -> Result<Vec<u8>> {
             &mut raw,
             &serde_json::to_string(&ssr.routes).map_err(FerriteError::Json)?,
         );
-        write_text(&mut raw, &ssr.base);
     } else {
         raw.push(0);
     }
@@ -170,6 +170,7 @@ fn decode_raw(raw: &[u8]) -> Result<EmbeddedPayload> {
             )));
         }
     }
+    let base = reader.text()?;
     let has_ssr = match reader.take_exact(1)?[0] {
         0 => false,
         1 => true,
@@ -183,18 +184,16 @@ fn decode_raw(raw: &[u8]) -> Result<EmbeddedPayload> {
         let artifact = reader.bytes()?;
         let runtime = serde_json::from_str(&reader.text()?).map_err(FerriteError::Json)?;
         let routes = serde_json::from_str(&reader.text()?).map_err(FerriteError::Json)?;
-        let base = reader.text()?;
         Some(EmbeddedSsr {
             artifact,
             runtime,
             routes,
-            base,
         })
     } else {
         None
     };
     reader.finish()?;
-    Ok(EmbeddedPayload { assets, ssr })
+    Ok(EmbeddedPayload { assets, ssr, base })
 }
 
 /// Decode a gzipped payload image (without the executable footer).
@@ -339,10 +338,18 @@ fn asset_response(
     }
 }
 
+fn normalize_base(base: &str) -> String {
+    if base == "/" {
+        "/".to_string()
+    } else {
+        format!("{}/", base.trim_end_matches('/'))
+    }
+}
+
 fn build_state(payload: EmbeddedPayload) -> Result<EmbeddedState> {
+    let base = normalize_base(&payload.base);
     let ssr = payload.ssr;
     let mut renderer = None;
-    let mut base = "/".to_string();
     let mut routes = ferrite_config::SsrConfig::default();
     if let Some(ssr) = ssr {
         if ssr.runtime.backend != "rquickjs" {
@@ -351,7 +358,6 @@ fn build_state(payload: EmbeddedPayload) -> Result<EmbeddedState> {
             ));
         }
         routes = ssr.routes;
-        base = format!("{}/", ssr.base.trim_end_matches('/'));
         let artifact = crate::SsrRendererArtifact::from_bytes(&ssr.artifact)?;
         let shell = if artifact.requires_default_shell() {
             let (_, shell) = asset_lookup(&payload.assets, "index.html").ok_or_else(|| {
@@ -546,6 +552,7 @@ mod tests {
                 ("/assets/app.js".to_string(), b"console.log(1)".to_vec()),
             ]),
             ssr: None,
+            base: "/".into(),
         }
     }
 
