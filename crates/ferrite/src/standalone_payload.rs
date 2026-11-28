@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
+use std::io::Seek as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -271,13 +272,39 @@ pub fn append_payload_image(mut executable: Vec<u8>, payload: &EmbeddedPayload) 
 /// Load the payload embedded in the current executable, when any.
 pub fn load_current_payload() -> Result<Option<EmbeddedPayload>> {
     let exe = std::env::current_exe()?;
-    let bytes = std::fs::read(&exe).map_err(|error| {
+    let mut file = std::fs::File::open(&exe).map_err(|error| {
         FerriteError::Build(format!(
-            "cannot read current executable {} for embedded standalone payload: {error}",
+            "cannot open current executable {} for embedded standalone payload: {error}",
             exe.display()
         ))
     })?;
-    decode_executable_payload(&bytes)
+    let executable_len = file.metadata()?.len();
+    if executable_len < FOOTER_LEN as u64 {
+        return Ok(None);
+    }
+    file.seek(std::io::SeekFrom::End(-(FOOTER_LEN as i64)))?;
+    let mut footer = [0_u8; FOOTER_LEN];
+    file.read_exact(&mut footer)?;
+    if &footer[16..] != MAGIC {
+        return Ok(None);
+    }
+    let compressed_len = u64::from_le_bytes(footer[..8].try_into().expect("u64 length"));
+    let uncompressed_len = u64::from_le_bytes(footer[8..16].try_into().expect("u64 length"));
+    let payload_len = compressed_len
+        .checked_add(FOOTER_LEN as u64)
+        .ok_or_else(|| FerriteError::Build("embedded standalone payload length overflow".into()))?;
+    if payload_len > executable_len {
+        return Err(FerriteError::Build(
+            "embedded standalone payload extends before the executable".into(),
+        ));
+    }
+    let compressed_len = usize::try_from(compressed_len).map_err(|_| {
+        FerriteError::Build("embedded standalone payload does not fit in memory".into())
+    })?;
+    file.seek(std::io::SeekFrom::Start(executable_len - payload_len))?;
+    let mut compressed = vec![0_u8; compressed_len];
+    file.read_exact(&mut compressed)?;
+    decode_payload_image(&compressed, uncompressed_len).map(Some)
 }
 
 #[derive(Clone)]
