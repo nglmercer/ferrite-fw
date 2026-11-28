@@ -117,6 +117,10 @@ impl<'a> Reader<'a> {
 
 /// Serialize and gzip a payload.
 pub fn encode_payload(payload: &EmbeddedPayload) -> Result<Vec<u8>> {
+    Ok(encode_payload_parts(payload)?.0)
+}
+
+fn encode_payload_parts(payload: &EmbeddedPayload) -> Result<(Vec<u8>, u64)> {
     let mut raw = Vec::new();
     write_u32(&mut raw, FORMAT_VERSION);
     write_u32(&mut raw, payload.assets.len() as u32);
@@ -146,7 +150,8 @@ pub fn encode_payload(payload: &EmbeddedPayload) -> Result<Vec<u8>> {
     }
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(&raw).expect("gzip write");
-    Ok(encoder.finish().expect("gzip finish"))
+    let raw_len = raw.len() as u64;
+    Ok((encoder.finish().expect("gzip finish"), raw_len))
 }
 
 fn decode_raw(raw: &[u8]) -> Result<EmbeddedPayload> {
@@ -255,15 +260,7 @@ pub fn decode_executable_payload(bytes: &[u8]) -> Result<Option<EmbeddedPayload>
 /// Append a payload and footer to an executable image.
 pub fn append_payload_image(mut executable: Vec<u8>, payload: &EmbeddedPayload) -> Result<Vec<u8>> {
     executable.truncate(executable_image_len(&executable));
-    let compressed = encode_payload(payload)?;
-    let raw_len = {
-        let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
-        let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw).map_err(|error| {
-            FerriteError::Build(format!("embedded payload gzip validation failed: {error}"))
-        })?;
-        raw.len() as u64
-    };
+    let (compressed, raw_len) = encode_payload_parts(payload)?;
     executable.extend_from_slice(&compressed);
     executable.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
     executable.extend_from_slice(&raw_len.to_le_bytes());
@@ -285,16 +282,16 @@ pub fn load_current_payload() -> Result<Option<EmbeddedPayload>> {
 
 #[derive(Clone)]
 struct EmbeddedState {
-    assets: Arc<BTreeMap<String, Vec<u8>>>,
+    assets: Arc<BTreeMap<String, bytes::Bytes>>,
     renderer: Option<Arc<dyn ferrite_ssr::SsrAdapter>>,
     base: String,
     routes: ferrite_config::SsrConfig,
 }
 
 fn asset_lookup(
-    assets: &BTreeMap<String, Vec<u8>>,
+    assets: &BTreeMap<String, bytes::Bytes>,
     relative: &str,
-) -> Option<(&'static str, Vec<u8>)> {
+) -> Option<(&'static str, bytes::Bytes)> {
     let direct = format!("/{}", relative.trim_start_matches('/'));
     let mut candidates = vec![direct.clone()];
     if direct.ends_with('/') {
@@ -311,7 +308,7 @@ fn asset_lookup(
 }
 
 fn asset_response(
-    assets: &BTreeMap<String, Vec<u8>>,
+    assets: &BTreeMap<String, bytes::Bytes>,
     relative: &str,
     head: bool,
 ) -> axum::response::Response {
@@ -332,7 +329,12 @@ fn asset_response(
                     .parse()
                     .expect("valid embedded asset length"),
             );
-            (headers, if head { Vec::new() } else { bytes }).into_response()
+            let body = if head {
+                axum::body::Body::empty()
+            } else {
+                axum::body::Body::from(bytes)
+            };
+            (headers, body).into_response()
         }
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -349,6 +351,11 @@ fn normalize_base(base: &str) -> String {
 fn build_state(payload: EmbeddedPayload) -> Result<EmbeddedState> {
     let base = normalize_base(&payload.base);
     let ssr = payload.ssr;
+    let assets: BTreeMap<String, bytes::Bytes> = payload
+        .assets
+        .into_iter()
+        .map(|(path, bytes)| (path, bytes::Bytes::from(bytes)))
+        .collect();
     let mut renderer = None;
     let mut routes = ferrite_config::SsrConfig::default();
     if let Some(ssr) = ssr {
@@ -360,12 +367,12 @@ fn build_state(payload: EmbeddedPayload) -> Result<EmbeddedState> {
         routes = ssr.routes;
         let artifact = crate::SsrRendererArtifact::from_bytes(&ssr.artifact)?;
         let shell = if artifact.requires_default_shell() {
-            let (_, shell) = asset_lookup(&payload.assets, "index.html").ok_or_else(|| {
+            let (_, shell) = asset_lookup(&assets, "index.html").ok_or_else(|| {
                 FerriteError::Build(
                     "embedded standalone payload lacks the default SSR shell".into(),
                 )
             })?;
-            String::from_utf8(shell).map_err(|error| {
+            String::from_utf8(shell.to_vec()).map_err(|error| {
                 FerriteError::Build(format!("embedded SSR shell is not UTF-8: {error}"))
             })?
         } else {
@@ -392,7 +399,7 @@ fn build_state(payload: EmbeddedPayload) -> Result<EmbeddedState> {
         }
     }
     Ok(EmbeddedState {
-        assets: Arc::new(payload.assets),
+        assets: Arc::new(assets),
         renderer,
         base,
         routes,
@@ -584,10 +591,13 @@ mod tests {
     #[test]
     fn asset_lookup_finds_nested_index() {
         let mut assets = BTreeMap::new();
-        assets.insert("/products/item/index.html".to_string(), b"nested".to_vec());
+        assets.insert(
+            "/products/item/index.html".to_string(),
+            bytes::Bytes::from_static(b"nested"),
+        );
         assert_eq!(
             asset_lookup(&assets, "products/item").map(|(_, bytes)| bytes),
-            Some(b"nested".to_vec())
+            Some(bytes::Bytes::from_static(b"nested"))
         );
     }
 }
