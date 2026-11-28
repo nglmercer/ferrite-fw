@@ -805,12 +805,12 @@ if (typeof console === 'undefined') globalThis.console = {log(){},info(){},warn(
 if (typeof setTimeout === 'undefined') {
   globalThis.setTimeout = function setTimeout(callback, delay, ...args) {
     if (typeof callback !== 'function') throw new TypeError('setTimeout callback must be a function');
-    return globalThis.__ferriteSetTimeout(function ferriteTimer() { callback(...args); }, delay);
+    return globalThis.__ferriteSetTimeout(function ferriteTimer() { callback(...args); }, Number(delay));
   };
   globalThis.clearTimeout = function clearTimeout(id) { globalThis.__ferriteClearTimeout(id); };
   globalThis.setInterval = function setInterval(callback, delay, ...args) {
     if (typeof callback !== 'function') throw new TypeError('setInterval callback must be a function');
-    return globalThis.__ferriteSetInterval(function ferriteInterval() { callback(...args); }, delay);
+    return globalThis.__ferriteSetInterval(function ferriteInterval() { callback(...args); }, Number(delay));
   };
   globalThis.clearInterval = function clearInterval(id) { globalThis.__ferriteClearTimeout(id); };
 }
@@ -1572,7 +1572,7 @@ mod tests {
                     const id = setInterval(() => {
                       count += 1;
                       if (count === 3) { clearInterval(id); resolve(count); }
-                    }, 1);
+                    }, "1");
                     setTimeout(() => reject(new Error('interval did not repeat')), 100);
                   });
                 }"#,
