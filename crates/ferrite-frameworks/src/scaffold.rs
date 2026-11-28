@@ -216,7 +216,7 @@ pub fn files(profile: &TemplateProfile, name: &str) -> Result<BTreeMap<String, S
     };
     files.insert(format!("src/main.{extension}"), format!("import './style.css';\n{main}let count = 0;\nbutton.addEventListener('click', () => {{ count += 1; button.textContent = `count: ${{count}}`; }});\n"));
     files.insert("index.html".into(), format!("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"icon\" href=\"/favicon.svg\"><title>Ferrite app</title></head><body><main id=\"app\"><h1>Hello Ferrite</h1><button id=\"counter\" type=\"button\">count: 0</button></main><script type=\"module\" src=\"/src/main.{extension}\"></script></body></html>\n"));
-    files.insert("src/style.css".into(), "body { font-family: system-ui; margin: 3rem; } button { padding: .5rem 1rem; cursor: pointer; }\n".into());
+    files.insert("src/style.css".into(), "body { font-family: system-ui; margin: 3rem; } button { padding: .5rem 1rem; cursor: pointer; background-color: rgb(0, 128, 0); }\n".into());
     files.insert(
         "ferrite.toml".into(),
         "[server]\nport = 5173\n\n[build]\nentries = [\"index.html\"]\n".into(),
