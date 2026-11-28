@@ -458,7 +458,7 @@ async fn embedded_handler(
     let Some(relative) = path.strip_prefix(&state.base) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if relative == "server" || relative.starts_with("server/") {
+    if state.renderer.is_some() && (relative == "server" || relative.starts_with("server/")) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if state.renderer.is_some() && state.routes.matches_route(&format!("/{relative}")) {
