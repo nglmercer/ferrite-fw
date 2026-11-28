@@ -570,12 +570,14 @@ pub fn write_ssr_standalone_embedded_with_routes(
     }
     let artifact = read_validated_ssr_artifact(out_dir)?;
     let artifact_bytes = serde_json::to_vec(&artifact).map_err(FerriteError::Json)?;
+    let mut embedded_runtime = runtime.clone();
+    embedded_runtime.backend = "rquickjs".into();
     let (binary, files, bytes) = write_embedded_binary(
         out_dir,
         base,
         Some(crate::standalone_payload::EmbeddedSsr {
             artifact: artifact_bytes,
-            runtime: runtime.clone(),
+            runtime: embedded_runtime,
             routes: routes.clone(),
         }),
     )?;
