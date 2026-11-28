@@ -59,10 +59,11 @@ def plan(profile, performance_report=None):
         commands.append(["cargo", "test", "--locked", "-p", "ferrite-test", "--features", "rquickjs", "--test", "ssr_documents", "--test", "ssr_routes", "--test", "prerender"])
         for engine in ("chromium", "firefox"):
             commands.append(exact("ferrite-test", "ssr_islands", f"{engine}_framework_islands_dev_preview_and_static", "rquickjs"))
+        if sys.platform.startswith("linux"):
+            commands.append(["cargo", "build", "--locked", "-p", "ferrite-cli", "--features", "rquickjs"])
         commands.append(exact("ferrite-test", "ssr_islands", "standalone_framework_islands_without_node", "rquickjs"))
         commands.append(exact("ferrite-test", "standalone", "standalone_ssr_build_compiles_and_renders_without_node", "rquickjs"))
         if sys.platform.startswith("linux"):
-            commands.append(["cargo", "build", "--locked", "-p", "ferrite-cli", "--features", "rquickjs"])
             commands.append(exact("ferrite-test", "ssr_documents", "cli_streamed_documents_prerender_without_node", "rquickjs"))
     if profile in ("production", "all"):
         commands.append(["cargo", "test", "--locked", "-p", "ferrite-transform", "-p", "ferrite-bundler", "--lib"])
@@ -115,6 +116,7 @@ def plan(profile, performance_report=None):
             str(report),
         ])
     if profile in ("standalone", "all"):
+        commands.append(["cargo", "build", "--locked", "-p", "ferrite-cli", "--features", "rquickjs"])
         for name in ("standalone_build_compiles_and_serves", "standalone_ssr_build_compiles_and_renders_without_node"):
             commands.append(exact("ferrite-test", "standalone", name, "rquickjs"))
         if sys.platform.startswith("linux"):
