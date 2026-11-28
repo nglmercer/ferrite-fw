@@ -169,7 +169,8 @@ def package(args: argparse.Namespace) -> dict:
         metadata_path = Path(temp) / f"{base}.metadata.json"
         metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
         checksum_path = Path(temp) / f"{base}.SHA256SUMS"
-        checksum_path.write_text(f"{artifact_sha}  {artifact_name}\n")
+        with checksum_path.open("w", encoding="utf-8", newline="\n") as checksum_file:
+            checksum_file.write(f"{artifact_sha}  {artifact_name}\n")
 
         published = []
         for path in (artifact, checksum_path, metadata_path):
