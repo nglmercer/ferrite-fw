@@ -172,12 +172,15 @@ def package(args: argparse.Namespace) -> dict:
         with checksum_path.open("w", encoding="utf-8", newline="\n") as checksum_file:
             checksum_file.write(f"{artifact_sha}  {artifact_name}\n")
 
+        publication = [
+            (path, out_dir / path.name) for path in (artifact, checksum_path, metadata_path)
+        ]
+        existing = [destination for _, destination in publication if destination.exists()]
+        if existing and not args.force:
+            raise RuntimeError(f"release output already exists: {existing[0]}")
         published = []
-        for path in (artifact, checksum_path, metadata_path):
-            destination = out_dir / path.name
+        for path, destination in publication:
             if destination.exists():
-                if not args.force:
-                    raise RuntimeError(f"release output already exists: {destination}")
                 destination.unlink()
             shutil.move(str(path), destination)
             published.append(destination)

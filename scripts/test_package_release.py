@@ -92,11 +92,16 @@ class PackageReleaseTests(unittest.TestCase):
             fake_binary(binary)
             output = root / "out"
             self.assertEqual(run_package(binary, "linux-test", output).returncode, 0)
+            artifact = output / "ferrite-9.9.9-linux-test.tar.gz"
+            original_artifact = artifact.read_bytes()
+            artifact.unlink()
             result = run_package(binary, "linux-test", output)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("already exists", result.stderr)
+            self.assertFalse(artifact.exists(), "failed preflight must not publish a partial artifact")
             result = run_package(binary, "linux-test", output, "--force")
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(artifact.read_bytes(), original_artifact)
 
     def test_embedded_application_binary_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
