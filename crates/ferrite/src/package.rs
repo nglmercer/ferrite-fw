@@ -157,14 +157,22 @@ fn standalone_runtime_template() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("FERRITE_STANDALONE_TEMPLATE") {
         return Ok(PathBuf::from(path));
     }
-    if let Some(path) = std::env::var_os("FERRITE_CLI_PATH") {
-        return Ok(PathBuf::from(path));
-    }
-    std::env::current_exe().map_err(|error| {
+    let current = std::env::current_exe().map_err(|error| {
         FerriteError::Build(format!(
             "cannot locate the current Ferrite executable for standalone packaging: {error}"
         ))
-    })
+    })?;
+    if current
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "ferrite")
+    {
+        return Ok(current);
+    }
+    if let Some(path) = std::env::var_os("FERRITE_CLI_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(current)
 }
 
 fn embedded_binary_path(out_dir: &Path) -> PathBuf {
@@ -538,6 +546,11 @@ pub fn write_ssr_standalone_embedded_with_routes(
 ) -> Result<StandaloneReport> {
     routes.validate_routes()?;
     validate_embedded_ssr_standalone_inputs(opts, runtime, base)?;
+    if opts.target.is_some() && std::env::var_os("FERRITE_STANDALONE_TEMPLATE").is_none() {
+        return Err(FerriteError::Build(
+            "cross-target SSR standalone requires FERRITE_STANDALONE_TEMPLATE pointing to a Ferrite executable built for that target; host packaging does not use --target".into(),
+        ));
+    }
     let artifact = read_validated_ssr_artifact(out_dir)?;
     let artifact_bytes = serde_json::to_vec(&artifact).map_err(FerriteError::Json)?;
     let (binary, files, bytes) = write_embedded_binary(
