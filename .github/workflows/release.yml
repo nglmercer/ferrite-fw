@@ -92,7 +92,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-files/* --clobber
-          else
-            gh release create "$RELEASE_TAG" release-files/* --title "$RELEASE_TAG" --generate-notes
+            echo "release $RELEASE_TAG already exists; immutable artifacts are not replaced" >&2
+            exit 1
           fi
+          gh release create "$RELEASE_TAG" release-files/* --title "$RELEASE_TAG" --generate-notes
