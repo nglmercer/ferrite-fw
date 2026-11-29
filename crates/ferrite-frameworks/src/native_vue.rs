@@ -125,7 +125,8 @@ fn validate_output(request: &CompileRequest, output: &VerterCompileResult) -> Re
             request.filename.display()
         )));
     }
-    for style in &output.styles {
+    let style_positions = style_content_positions(&request.source);
+    for (style_index, style) in output.styles.iter().enumerate() {
         if style.attrs.iter().any(|(name, _)| name == "src") {
             return Err(FerriteError::Build(format!(
                 "{}: external style blocks require an explicit dependency integration",
@@ -136,6 +137,15 @@ fn validate_output(request: &CompileRequest, output: &VerterCompileResult) -> Re
             return Err(FerriteError::Build(format!(
                 "{}: style languages other than css require a configured preprocessor",
                 request.filename.display()
+            )));
+        }
+        if css_has_unclosed_block(&style.code) {
+            let (line, column) = style_positions.get(style_index).copied().unwrap_or((1, 1));
+            return Err(FerriteError::Build(format!(
+                "{}:{}:{}: Unclosed block",
+                request.filename.display(),
+                line,
+                column
             )));
         }
     }
@@ -355,6 +365,68 @@ fn compose_pieces(
     Ok((code, map))
 }
 
+fn css_has_unclosed_block(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut comment = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let char = bytes[index];
+        let next = bytes.get(index + 1).copied();
+        if comment {
+            if char == b'*' && next == Some(b'/') {
+                comment = false;
+                index += 1;
+            }
+        } else if let Some(active_quote) = quote {
+            if char == b'\\' {
+                index += 1;
+            } else if char == active_quote {
+                quote = None;
+            }
+        } else if char == b'/' && next == Some(b'*') {
+            comment = true;
+            index += 1;
+        } else if matches!(char, b'\'' | b'"') {
+            quote = Some(char);
+        } else if char == b'\\' {
+            index += 1;
+        } else if char == b'{' {
+            depth += 1;
+        } else if char == b'}' {
+            depth = depth.saturating_sub(1);
+        }
+        index += 1;
+    }
+    depth > 0
+}
+
+fn style_content_positions(source: &str) -> Vec<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut positions = Vec::new();
+    let mut offset = 0;
+    while let Some(relative) = source[offset..].find("<style") {
+        let tag_start = offset + relative;
+        let Some(close) = source[tag_start..].find('>') else {
+            break;
+        };
+        let content_start = tag_start + close + 1;
+        let line = bytes[..content_start]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count()
+            + 1;
+        let line_start = source[..content_start]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        positions.push((line, content_start - line_start + 1));
+        offset = content_start;
+    }
+    positions
+}
+
 fn extract_module_exports(css: &str) -> Option<Vec<(String, String)>> {
     let bytes = css.as_bytes();
     let mut exports = Vec::new();
@@ -559,6 +631,23 @@ mod tests {
                 .to_string()
         };
         assert_ne!(signature(&with_template), signature(&without_template));
+    }
+
+    #[test]
+    fn unclosed_style_block_is_a_compiler_error() {
+        let error = compile_vue_core(
+            Path::new("/"),
+            CompileRequest {
+                framework: Framework::Vue,
+                filename: PathBuf::from("/src/App.vue"),
+                source: "<script setup>const count = 1;</script>\n<template><button>{{ count }}</button></template>\n<style>button { color: red;</style>\n".into(),
+                target: CompileTarget::Client,
+                development: false,
+                module: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Unclosed block"), "{error}");
     }
 
     #[test]

@@ -13,7 +13,7 @@ does not yet mean every framework profile satisfies that requirement.
 | Vue 3.5.22 | Official browser compiler embedded in rquickjs | No for the default embedded host | Experimental operational Rust-only profile; explicit Node remains a transitional fallback |
 | Svelte 5.39.6 | Official self-contained compiler embedded in rquickjs | No for the default embedded host | Experimental operational Rust-only profile; explicit Node remains a transitional fallback |
 
-`framework.compiler_host = "rust"` is an experimental opt-in for Vue that compiles through the Rust-native Verter pipeline without QuickJS or an embedded JavaScript compiler. It currently has reduced source-map/type-analysis parity and does not support Svelte.
+`framework.compiler_host = "rust"` is an experimental opt-in for Vue that compiles through the Rust-native Verter pipeline without QuickJS or an embedded JavaScript compiler. It currently has reduced external type-analysis parity and does not support Svelte.
 
 The SSR embedded runtime remains separate from framework compilation. Vue 3.5.22
 and Svelte 5.39.6 use the same embedded runtime technology for their official
