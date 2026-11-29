@@ -605,9 +605,9 @@ impl<'a> ClientCodegen<'a> {
                                     self.source,
                                     true,
                                 )?;
+                                validate_dynamic_attribute_target(&element.name, &named.name)?;
                                 has_dynamic_class |= &*named.name == "class";
-                                has_dynamic_class |= &*named.name == "class";
-                            dynamic_attributes.push((named.name.to_string(), expression));
+                                dynamic_attributes.push((named.name.to_string(), expression));
                             } else {
                                 let mut value = String::new();
                                 for part in values.iter() {
@@ -631,6 +631,8 @@ impl<'a> ClientCodegen<'a> {
                                 self.state_vars,
                                 self.proxied_states,
                             )?;
+                            validate_dynamic_attribute_target(&element.name, &named.name)?;
+                            has_dynamic_class |= &*named.name == "class";
                             dynamic_attributes.push((named.name.to_string(), expression));
                         }
                         AttributeValueKind::Boolean(false) => {}
@@ -728,6 +730,13 @@ impl<'a> ClientCodegen<'a> {
         if let Some(variable) = &variable {
             let dynamic_class_scoped = dynamic_attributes.iter().any(|(name, _)| name == "class")
                 && element_matches_dynamic_class_selectors(element, self.selectors);
+            if dynamic_attributes
+                .iter()
+                .any(|(name, _)| name == "value" || name == "checked")
+            {
+                self.operations
+                    .push_str(&format!("\t$.remove_input_defaults({variable});\n"));
+            }
             for (name, expression) in dynamic_attributes {
                 if name == "class" {
                     let hash = if dynamic_class_scoped {
@@ -737,6 +746,18 @@ impl<'a> ClientCodegen<'a> {
                     };
                     self.operations.push_str(&format!(
                         "\t$.template_effect(() => $.set_class({variable}, 1, $.clsx({expression}){hash}));\n"
+                    ));
+                } else if name == "value" {
+                    self.operations.push_str(&format!(
+                        "\t$.template_effect(() => $.set_value({variable}, {expression}));\n"
+                    ));
+                } else if name == "checked" {
+                    self.operations.push_str(&format!(
+                        "\t$.template_effect(() => $.set_checked({variable}, {expression}));\n"
+                    ));
+                } else if name == "selected" {
+                    self.operations.push_str(&format!(
+                        "\t$.template_effect(() => $.set_selected({variable}, {expression}));\n"
                     ));
                 } else if let Some(property) = boolean_attribute_property(&name) {
                     self.operations.push_str(&format!(
@@ -843,6 +864,23 @@ fn access(parent: &str, index: usize, root: bool) -> String {
         first
     } else {
         format!("$.sibling({first}, {index})")
+    }
+}
+
+fn validate_dynamic_attribute_target(element: &str, name: &str) -> std::result::Result<(), String> {
+    let element = element.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        "value" if element != "input" => Err(format!(
+            "dynamic `value` attributes on <{element}> are not yet supported; use <input> or the embedded compiler"
+        )),
+        "checked" if element != "input" => Err(format!(
+            "dynamic `checked` attributes are only supported on <input> in the Rust-native compiler"
+        )),
+        "selected" if element != "option" => Err(format!(
+            "dynamic `selected` attributes are only supported on <option> in the Rust-native compiler"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1633,6 +1671,7 @@ fn render_ssr_element(
                         if &*named.name == "style" {
                             return Err("dynamic style attributes are not yet supported".into());
                         }
+                        validate_dynamic_attribute_target(&element.name, &named.name)?;
                         if &*named.name == "class" {
                             has_dynamic_class = true;
                         }
@@ -1688,6 +1727,7 @@ fn render_ssr_element(
                     if &*named.name == "style" {
                         return Err("dynamic style attributes are not yet supported".into());
                     }
+                    validate_dynamic_attribute_target(&element.name, &named.name)?;
                     if &*named.name == "class" {
                         has_dynamic_class = true;
                         let hash = if element_matches_dynamic_class_selectors(element, selectors) {
@@ -2612,5 +2652,47 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             server.code
         );
         assert!(!server.code.contains(" class=\"svelte-"), "{}", server.code);
+    }
+    #[test]
+    fn dynamic_form_attributes_use_form_runtime_or_fail_explicitly() {
+        let input = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let value = $state('x'); let checked = $state(false);</script><input value={value} checked={checked}>",
+            ),
+        )
+        .unwrap();
+        assert!(
+            input.code.contains("$.remove_input_defaults"),
+            "{}",
+            input.code
+        );
+        assert!(input.code.contains("$.set_value"), "{}", input.code);
+        assert!(input.code.contains("$.set_checked"), "{}", input.code);
+        let option = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let selected = $state(true);</script><option selected={selected}>x</option>",
+            ),
+        )
+        .unwrap();
+        assert!(option.code.contains("$.set_selected"), "{}", option.code);
+        for source in [
+            "<script>let value = $state('x');</script><textarea value={value}></textarea>",
+            "<script>let value = $state('x');</script><select value={value}></select>",
+        ] {
+            let error = compile_svelte_core(
+                Path::new("/project"),
+                request(CompileTarget::Client, source),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("not yet supported") || error.contains("only supported"),
+                "{error}"
+            );
+        }
     }
 }
