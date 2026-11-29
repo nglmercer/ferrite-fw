@@ -103,12 +103,13 @@ fn compile_vue_core(root: &Path, request: CompileRequest) -> Result<CompileResul
         filename: Some(request.filename.to_string_lossy().into_owned()),
         is_production: !request.development,
         component_id: Some(scope_id.clone()),
-        skip_source_map: true,
+        skip_source_map: false,
         ..Default::default()
     };
     let verter_options = VerterCompileOptions {
         force_js: true,
         ssr: server,
+        source_map: true,
         ..Default::default()
     };
     let output =
@@ -160,8 +161,13 @@ fn assemble_output(
     scope_id: String,
     server: bool,
 ) -> Result<CompileResult> {
-    let mut pieces = Vec::new();
+    let mut pieces: Vec<(String, Option<String>)> = Vec::new();
     let has_template = output.template.is_some();
+    let script_map = output
+        .script
+        .as_ref()
+        .map(|script| script.source_map.clone())
+        .filter(|map| !map.is_empty());
     let mut script = output
         .script
         .map(|script| script.code)
@@ -169,7 +175,7 @@ fn assemble_output(
     strip_default_export(&mut script, &request.filename)?;
     terminate_script(&mut script);
     let signature_script = script.clone();
-    pieces.push(script);
+    pieces.push((script, script_map));
     if let Some(template) = output.template {
         let runtime_imports = template
             .imports
@@ -179,9 +185,12 @@ fn assemble_output(
         if !runtime_imports.is_empty() {
             pieces.insert(
                 0,
-                format!(
-                    "import {{ {} }} from \"vue\";\n",
-                    runtime_imports.join(", ")
+                (
+                    format!(
+                        "import {{ {} }} from \"vue\";\n",
+                        runtime_imports.join(", ")
+                    ),
+                    None,
                 ),
             );
         }
@@ -193,9 +202,12 @@ fn assemble_output(
         if !ssr_imports.is_empty() {
             pieces.insert(
                 0,
-                format!(
-                    "import {{ {} }} from \"vue/server-renderer\";\n",
-                    ssr_imports.join(", ")
+                (
+                    format!(
+                        "import {{ {} }} from \"vue/server-renderer\";\n",
+                        ssr_imports.join(", ")
+                    ),
+                    None,
                 ),
             );
         }
@@ -213,12 +225,18 @@ fn assemble_output(
                 1,
             );
         }
-        pieces.push(template_code);
-        pieces.push(if server {
-            format!("__sfc__.ssrRender = {generated_name};\n")
-        } else {
-            format!("__sfc__.render = {generated_name};\n")
-        });
+        pieces.push((
+            template_code,
+            (!template.source_map.is_empty()).then(|| template.source_map.clone()),
+        ));
+        pieces.push((
+            if server {
+                format!("__sfc__.ssrRender = {generated_name};\n")
+            } else {
+                format!("__sfc__.render = {generated_name};\n")
+            },
+            None,
+        ));
     }
     let has_scoped_styles = output.styles.iter().any(|style| style.scoped);
     let mut css_modules: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
@@ -246,9 +264,12 @@ fn assemble_output(
         }
     }
     if !css_modules.is_empty() {
-        pieces.push(format!(
-            "__sfc__.__cssModules = JSON.parse({});\n",
-            serde_json::to_string(&serde_json::to_string(&css_modules)?)?
+        pieces.push((
+            format!(
+                "__sfc__.__cssModules = JSON.parse({});\n",
+                serde_json::to_string(&serde_json::to_string(&css_modules)?)?
+            ),
+            None,
         ));
     }
     if request.development && !server {
@@ -259,9 +280,9 @@ fn assemble_output(
             has_template
         ])
         .to_string();
-        pieces.push(hmr_code(&scope_id, &signature_seed));
+        pieces.push((hmr_code(&scope_id, &signature_seed), None));
     }
-    pieces.push("export default __sfc__;\n".into());
+    pieces.push(("export default __sfc__;\n".into(), None));
     let css = output
         .styles
         .into_iter()
@@ -285,15 +306,53 @@ fn assemble_output(
             start: None,
         })
         .collect();
+    let (code, map) = compose_pieces(pieces)?;
     Ok(CompileResult {
-        code: pieces.concat(),
-        map: None,
+        code,
+        map,
         module_type: ModuleType::Js,
         css,
         dependencies: Vec::new(),
         diagnostics,
         compiler_version: "verter_core-0.0.1-beta.1".into(),
     })
+}
+
+fn compose_pieces(
+    pieces: Vec<(String, Option<String>)>,
+) -> Result<(String, Option<ferrite_core::SourceMap>)> {
+    let mut code = String::new();
+    let mut maps = Vec::new();
+    let mut offsets = Vec::new();
+    let mut line = 0;
+    for (piece, map) in pieces {
+        maps.push(map.unwrap_or_else(|| {
+            "{\"version\":3,\"sources\":[],\"names\":[],\"mappings\":\"A\"}".into()
+        }));
+        offsets.push(line);
+        code.push_str(&piece);
+        code.push('\n');
+        line += piece.bytes().filter(|byte| *byte == b'\n').count() as u32 + 1;
+    }
+    let decoded = maps
+        .iter()
+        .map(|map| {
+            oxc_sourcemap::SourceMap::from_json_string(map).map_err(|error| {
+                FerriteError::Build(format!(
+                    "native Vue compiler returned invalid source map: {error}"
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let pairs: Vec<_> = decoded.iter().zip(offsets).collect();
+    let map = (!pairs.is_empty())
+        .then(|| {
+            oxc_sourcemap::ConcatSourceMapBuilder::from_sourcemaps(&pairs)
+                .into_owned_sourcemap()
+                .to_json_string()
+        })
+        .map(ferrite_core::SourceMap::external);
+    Ok((code, map))
 }
 
 fn extract_module_exports(css: &str) -> Option<Vec<(String, String)>> {
@@ -470,6 +529,7 @@ mod tests {
         assert_eq!(result.css.len(), 1);
         assert!(result.css[0].code.contains("[data-v-"));
         assert!(!result.code.contains("__cssModules"));
+        assert!(result.map.is_some());
     }
 
     #[test]
