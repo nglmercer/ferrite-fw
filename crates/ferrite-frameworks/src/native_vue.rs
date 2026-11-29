@@ -125,7 +125,7 @@ fn validate_output(request: &CompileRequest, output: &VerterCompileResult) -> Re
             request.filename.display()
         )));
     }
-    let style_positions = style_content_positions(&request.source);
+    let style_blocks = style_contents(&request.source);
     for (style_index, style) in output.styles.iter().enumerate() {
         if style.attrs.iter().any(|(name, _)| name == "src") {
             return Err(FerriteError::Build(format!(
@@ -139,8 +139,15 @@ fn validate_output(request: &CompileRequest, output: &VerterCompileResult) -> Re
                 request.filename.display()
             )));
         }
-        if css_has_unclosed_block(&style.code) {
-            let (line, column) = style_positions.get(style_index).copied().unwrap_or((1, 1));
+        let validation_source = style_blocks
+            .get(style_index)
+            .map(|(_, _, content)| *content)
+            .unwrap_or(&style.code);
+        if css_has_unclosed_block(validation_source) {
+            let (line, column) = style_blocks
+                .get(style_index)
+                .map(|(line, column, _)| (*line, *column))
+                .unwrap_or((1, 1));
             return Err(FerriteError::Build(format!(
                 "{}:{}:{}: Unclosed block",
                 request.filename.display(),
@@ -402,29 +409,44 @@ fn css_has_unclosed_block(css: &str) -> bool {
     depth > 0
 }
 
-fn style_content_positions(source: &str) -> Vec<(usize, usize)> {
+fn style_contents(source: &str) -> Vec<(usize, usize, &str)> {
     let bytes = source.as_bytes();
-    let mut positions = Vec::new();
+    let mut blocks = Vec::new();
     let mut offset = 0;
     while let Some(relative) = source[offset..].find("<style") {
         let tag_start = offset + relative;
-        let Some(close) = source[tag_start..].find('>') else {
+        let Some(tag_close) = source[tag_start..].find('>') else {
             break;
         };
-        let content_start = tag_start + close + 1;
-        let line = bytes[..content_start]
-            .iter()
-            .filter(|byte| **byte == b'\n')
-            .count()
-            + 1;
-        let line_start = source[..content_start]
-            .rfind('\n')
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        positions.push((line, content_start - line_start + 1));
-        offset = content_start;
+        let tag_close = tag_start + tag_close;
+        let self_closing = source[..tag_close].trim_end().ends_with('/');
+        let content_start = tag_close + 1;
+        let close_tag = source[content_start..]
+            .find("</style")
+            .map(|index| content_start + index);
+        let content_end = close_tag.unwrap_or(source.len());
+        if !self_closing {
+            let line = bytes[..content_start]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1;
+            let line_start = source[..content_start]
+                .rfind('\n')
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            blocks.push((
+                line,
+                content_start - line_start + 1,
+                &source[content_start..content_end],
+            ));
+        }
+        if close_tag.is_none() {
+            break;
+        }
+        offset = content_end + "</style>".len();
     }
-    positions
+    blocks
 }
 
 fn extract_module_exports(css: &str) -> Option<Vec<(String, String)>> {
@@ -635,19 +657,26 @@ mod tests {
 
     #[test]
     fn unclosed_style_block_is_a_compiler_error() {
-        let error = compile_vue_core(
-            Path::new("/"),
-            CompileRequest {
-                framework: Framework::Vue,
-                filename: PathBuf::from("/src/App.vue"),
-                source: "<script setup>const count = 1;</script>\n<template><button>{{ count }}</button></template>\n<style>button { color: red;</style>\n".into(),
-                target: CompileTarget::Client,
-                development: false,
-                module: false,
-            },
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("Unclosed block"), "{error}");
+        for style in [
+            "<style>button { color: red;</style>",
+            "<style scoped>button { color: red;</style>",
+        ] {
+            let error = compile_vue_core(
+                Path::new("/"),
+                CompileRequest {
+                    framework: Framework::Vue,
+                    filename: PathBuf::from("/src/App.vue"),
+                    source: format!(
+                        "<script setup>const count = 1;</script>\n<template><button>{{{{ count }}}}</button></template>\n{style}\n"
+                    ),
+                    target: CompileTarget::Client,
+                    development: false,
+                    module: false,
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("Unclosed block"), "{error}");
+        }
     }
 
     #[test]
