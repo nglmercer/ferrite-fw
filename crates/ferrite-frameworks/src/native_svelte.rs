@@ -185,14 +185,14 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
         }
         let mut output = String::from("import 'svelte/internal/disclose-version';\nimport * as $ from 'svelte/internal/client';\n\n");
         output.push_str(&format!(
-            "var root = $.from_html(`{}`, 1);\n\n",
+            "var $$root = $.from_html(`{}`, 1);\n\n",
             escape_template(&template)
         ));
         output.push_str(&format!(
             "export default function {component}($$anchor) {{\n"
         ));
         output.push_str(&indent(&script.client));
-        output.push_str("\tvar fragment = root();\n");
+        output.push_str("\tvar fragment = $$root();\n");
         output.push_str(&client.operations);
         output.push_str("\t$.append($$anchor, fragment);\n}\n");
         output
@@ -1589,6 +1589,26 @@ let count: number = $state(0);
         .unwrap_err()
         .to_string();
         assert!(error.contains("complex CSS selector"), "{error}");
+    }
+
+    #[test]
+    fn user_root_binding_does_not_collide_with_template_factory() {
+        let source = "<script>const root = 'Inicio';</script><h1>{root}</h1>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("var $$root = $.from_html"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.code.contains("var fragment = $$root()"),
+            "{}",
+            result.code
+        );
     }
 
     #[test]
