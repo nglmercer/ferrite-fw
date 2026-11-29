@@ -580,6 +580,7 @@ impl<'a> ClientCodegen<'a> {
         html.push('<');
         html.push_str(&element.name);
         let mut class_value = None;
+        let mut has_dynamic_class = false;
         let mut dynamic_attributes = Vec::new();
         for attribute in element.attributes.iter() {
             match attribute {
@@ -594,8 +595,8 @@ impl<'a> ClientCodegen<'a> {
                         }
                         AttributeValueKind::Values(values) => {
                             if values.iter().any(|part| matches!(part, AttributeValue::ExpressionTag(_))) {
-                                if &*named.name == "class" || &*named.name == "style" {
-                                    return Err("dynamic class and style attributes are not yet supported".into());
+                                if &*named.name == "style" {
+                                    return Err("dynamic style attributes are not yet supported".into());
                                 }
                                 let expression = attribute_values_expression(
                                     values,
@@ -604,7 +605,9 @@ impl<'a> ClientCodegen<'a> {
                                     self.source,
                                     true,
                                 )?;
-                                dynamic_attributes.push((named.name.to_string(), expression));
+                                has_dynamic_class |= &*named.name == "class";
+                                has_dynamic_class |= &*named.name == "class";
+                            dynamic_attributes.push((named.name.to_string(), expression));
                             } else {
                                 let mut value = String::new();
                                 for part in values.iter() {
@@ -620,8 +623,8 @@ impl<'a> ClientCodegen<'a> {
                             }
                         }
                         AttributeValueKind::ExpressionTag(tag) => {
-                            if &*named.name == "class" || &*named.name == "style" {
-                                return Err("dynamic class and style attributes are not yet supported".into());
+                            if &*named.name == "style" {
+                                return Err("dynamic style attributes are not yet supported".into());
                             }
                             let expression = rewrite_state_expression(
                                 expression_source(self.source, &tag.expression),
@@ -637,7 +640,9 @@ impl<'a> ClientCodegen<'a> {
                 _ => return Err("spread, bind, class, style, transition, animation, action, and attachment directives are not yet supported".into()),
             }
         }
-        if element_matches_simple_selectors(element, self.selectors, class_value.as_deref()) {
+        if !has_dynamic_class
+            && element_matches_simple_selectors(element, self.selectors, class_value.as_deref())
+        {
             if class_value.is_none() {
                 html.push_str(&format!(" class=\"{}\"", self.scope_hash));
             } else {
@@ -721,8 +726,19 @@ impl<'a> ClientCodegen<'a> {
             html.push('>');
         }
         if let Some(variable) = &variable {
+            let dynamic_class_scoped = dynamic_attributes.iter().any(|(name, _)| name == "class")
+                && element_matches_dynamic_class_selectors(element, self.selectors);
             for (name, expression) in dynamic_attributes {
-                if let Some(property) = boolean_attribute_property(&name) {
+                if name == "class" {
+                    let hash = if dynamic_class_scoped {
+                        format!(", '{}'", self.scope_hash)
+                    } else {
+                        String::new()
+                    };
+                    self.operations.push_str(&format!(
+                        "\t$.template_effect(() => $.set_class({variable}, 1, $.clsx({expression}){hash}));\n"
+                    ));
+                } else if let Some(property) = boolean_attribute_property(&name) {
                     self.operations.push_str(&format!(
                         "\t$.template_effect(() => {{ {variable}.{property} = {expression}; }});\n"
                     ));
@@ -1598,6 +1614,7 @@ fn render_ssr_element(
     output.push('<');
     output.push_str(&element.name);
     let mut class_value = None;
+    let mut has_dynamic_class = false;
     for attribute in element.attributes.iter() {
         if let Attribute::Attribute(named) = attribute {
             if named.name.starts_with("on") {
@@ -1613,10 +1630,11 @@ fn render_ssr_element(
                         .iter()
                         .any(|part| matches!(part, AttributeValue::ExpressionTag(_)))
                     {
-                        if &*named.name == "class" || &*named.name == "style" {
-                            return Err(
-                                "dynamic class and style attributes are not yet supported".into()
-                            );
+                        if &*named.name == "style" {
+                            return Err("dynamic style attributes are not yet supported".into());
+                        }
+                        if &*named.name == "class" {
+                            has_dynamic_class = true;
                         }
                         let expression = attribute_values_expression(
                             values,
@@ -1625,7 +1643,29 @@ fn render_ssr_element(
                             source,
                             false,
                         )?;
-                        output.push_str(&format!("${{$.attr('{}', {})}}", named.name, expression));
+                        if &*named.name == "class" {
+                            let hash =
+                                if element_matches_dynamic_class_selectors(element, selectors) {
+                                    format!(", '{}'", scope_hash)
+                                } else {
+                                    String::new()
+                                };
+                            output.push_str(&format!(
+                                "${{$.attr_class($.clsx({}){})}}",
+                                expression, hash
+                            ));
+                        } else {
+                            output.push_str(&format!(
+                                "${{$.attr('{}', {}{})}}",
+                                named.name,
+                                expression,
+                                if is_boolean_attribute(&named.name) {
+                                    ", true"
+                                } else {
+                                    ""
+                                }
+                            ));
+                        }
                     } else {
                         let mut value = String::new();
                         for part in values.iter() {
@@ -1645,21 +1685,33 @@ fn render_ssr_element(
                     }
                 }
                 AttributeValueKind::ExpressionTag(tag) => {
-                    if &*named.name == "class" || &*named.name == "style" {
-                        return Err(
-                            "dynamic class and style attributes are not yet supported".into()
-                        );
+                    if &*named.name == "style" {
+                        return Err("dynamic style attributes are not yet supported".into());
                     }
-                    output.push_str(&format!(
-                        "${{$.attr('{}', {}{})}}",
-                        named.name,
-                        expression_source(source, &tag.expression),
-                        if is_boolean_attribute(&named.name) {
-                            ", true"
+                    if &*named.name == "class" {
+                        has_dynamic_class = true;
+                        let hash = if element_matches_dynamic_class_selectors(element, selectors) {
+                            format!(", '{}'", scope_hash)
                         } else {
-                            ""
-                        }
-                    ));
+                            String::new()
+                        };
+                        output.push_str(&format!(
+                            "${{$.attr_class($.clsx({}){})}}",
+                            expression_source(source, &tag.expression),
+                            hash
+                        ));
+                    } else {
+                        output.push_str(&format!(
+                            "${{$.attr('{}', {}{})}}",
+                            named.name,
+                            expression_source(source, &tag.expression),
+                            if is_boolean_attribute(&named.name) {
+                                ", true"
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
                 }
                 AttributeValueKind::Boolean(false) => {}
             }
@@ -1667,7 +1719,9 @@ fn render_ssr_element(
             return Err("advanced attributes are not yet supported".into());
         }
     }
-    if element_matches_simple_selectors(element, selectors, class_value.as_deref()) {
+    if !has_dynamic_class
+        && element_matches_simple_selectors(element, selectors, class_value.as_deref())
+    {
         if let Some(class_value) = class_value {
             let needle = format!(" class=\"{}\"", escape_template(&escape_attr(&class_value)));
             let replacement = format!(
@@ -1772,6 +1826,53 @@ fn element_matches_simple_selectors(
     selectors.iter().any(|selector| {
         simple_selector_matches(element, selector, class_value, id_value.as_deref())
     })
+}
+
+fn element_matches_dynamic_class_selectors(element: &RegularElement, selectors: &[String]) -> bool {
+    let id_value = element.attributes.iter().find_map(|attribute| {
+        if let Attribute::Attribute(named) = attribute {
+            if &*named.name == "id" {
+                return attribute_text(&named.value);
+            }
+        }
+        None
+    });
+    selectors.iter().any(|selector| {
+        simple_selector_matches_dynamic_class(element, selector, id_value.as_deref())
+    })
+}
+
+fn simple_selector_matches_dynamic_class(
+    element: &RegularElement,
+    selector: &str,
+    id_value: Option<&str>,
+) -> bool {
+    let mut rest = selector.trim();
+    let type_end = rest
+        .find(|char| char == '.' || char == '#')
+        .unwrap_or(rest.len());
+    let tag = &rest[..type_end];
+    if !tag.is_empty() && tag != "*" && tag != &*element.name {
+        return false;
+    }
+    rest = &rest[type_end..];
+    while !rest.is_empty() {
+        let class = rest.starts_with('.');
+        let id = rest.starts_with('#');
+        if !class && !id {
+            return false;
+        }
+        rest = &rest[1..];
+        let end = rest
+            .find(|char| char == '.' || char == '#')
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() || (id && id_value != Some(name)) {
+            return false;
+        }
+        rest = &rest[end..];
+    }
+    true
 }
 
 fn simple_selector_matches(
@@ -2483,5 +2584,33 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             "{}",
             result.css[0].code
         );
+    }
+    #[test]
+    fn dynamic_class_uses_scoped_class_runtime() {
+        let source = "<script>let cls = $state('active');</script><button class={cls}>x</button><style>button.active { color: red; }</style>";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            client
+                .code
+                .contains("$.set_class(el_1, 1, $.clsx($.get(cls))"),
+            "{}",
+            client.code
+        );
+        assert!(client.code.contains(", 'svelte-"), "{}", client.code);
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(
+            server.code.contains("$.attr_class($.clsx(cls), 'svelte-"),
+            "{}",
+            server.code
+        );
+        assert!(!server.code.contains(" class=\"svelte-"), "{}", server.code);
     }
 }
