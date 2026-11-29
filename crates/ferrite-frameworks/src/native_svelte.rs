@@ -425,21 +425,29 @@ impl<'a> ClientCodegen<'a> {
     ) -> std::result::Result<String, String> {
         let nodes = significant_nodes(fragment);
         let mut html = String::new();
-        for (index, node) in nodes.iter().enumerate() {
-            match node {
-                Node::Text(text) => html.push_str(&text.raw),
-                Node::Comment(comment) => {
+        for (index, template_node) in nodes.iter().enumerate() {
+            match template_node {
+                TemplateNode::Space => html.push(' '),
+                TemplateNode::Node(Node::Text(text)) => html.push_str(&text.raw),
+                TemplateNode::Node(Node::Comment(comment)) => {
                     html.push_str("<!--");
                     html.push_str(&comment.data);
                     html.push_str("-->");
                 }
-                Node::ExpressionTag(_) => {
-                    return Err("bare root/expression text outside an element is not yet supported".into());
+                TemplateNode::Node(Node::ExpressionTag(_)) => {
+                    return Err(
+                        "bare root/expression text outside an element is not yet supported".into(),
+                    );
                 }
-                Node::RegularElement(element) => {
+                TemplateNode::Node(Node::RegularElement(element)) => {
                     html.push_str(&self.compile_element(element, parent, index, root)?);
                 }
-                _ => return Err(format!("Svelte template construct `{}` is not yet supported by the Rust-native compiler", node_name(node))),
+                TemplateNode::Node(node) => {
+                    return Err(format!(
+                        "Svelte template construct `{}` is not yet supported by the Rust-native compiler",
+                        node_name(node)
+                    ));
+                }
             }
         }
         Ok(html)
@@ -516,13 +524,16 @@ impl<'a> ClientCodegen<'a> {
         }
         html.push('>');
         let children = significant_nodes(&element.fragment);
-        let text_container = children
-            .iter()
-            .all(|node| matches!(node, Node::Text(_) | Node::ExpressionTag(_)));
+        let text_container = children.iter().all(|node| {
+            matches!(
+                node,
+                TemplateNode::Space | TemplateNode::Node(Node::Text(_) | Node::ExpressionTag(_))
+            )
+        });
         if text_container {
             let has_expression = children
                 .iter()
-                .any(|node| matches!(node, Node::ExpressionTag(_)));
+                .any(|node| matches!(node, TemplateNode::Node(Node::ExpressionTag(_))));
             if has_expression {
                 html.push(' ');
                 let variable = variable.as_ref().ok_or_else(|| {
@@ -538,7 +549,7 @@ impl<'a> ClientCodegen<'a> {
                 ));
             } else {
                 for node in children {
-                    if let Node::Text(text) = node {
+                    if let TemplateNode::Node(Node::Text(text)) = node {
                         html.push_str(&text.raw);
                     }
                 }
@@ -547,8 +558,8 @@ impl<'a> ClientCodegen<'a> {
             if element_needs_dynamic_children(element) {
                 let significant = significant_nodes(&element.fragment);
                 let last_dynamic = significant.iter().rposition(|node| match node {
-                    Node::ExpressionTag(_) => true,
-                    Node::RegularElement(child) => element_needs_dynamic(child),
+                    TemplateNode::Node(Node::ExpressionTag(_)) => true,
+                    TemplateNode::Node(Node::RegularElement(child)) => element_needs_dynamic(child),
                     _ => false,
                 });
                 if last_dynamic.is_some_and(|index| index + 1 < significant.len()) {
@@ -607,12 +618,45 @@ impl<'a> ClientCodegen<'a> {
     }
 }
 
-fn significant_nodes(fragment: &Fragment) -> Vec<&Node> {
-    fragment
+#[derive(Clone, Copy)]
+enum TemplateNode<'a> {
+    Node(&'a Node),
+    /// Svelte collapses whitespace-only text between meaningful sibling nodes
+    /// to one space, while removing whitespace-only boundary text.
+    Space,
+}
+
+fn significant_nodes(fragment: &Fragment) -> Vec<TemplateNode<'_>> {
+    let meaningful = fragment
         .nodes
         .iter()
-        .filter(|node| !matches!(node, Node::Text(text) if text.raw.trim().is_empty()))
-        .collect()
+        .enumerate()
+        .filter(|(_, node)| !matches!(node, Node::Text(text) if text.raw.trim().is_empty()))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let Some((first, last)) = meaningful.first().copied().zip(meaningful.last().copied()) else {
+        return Vec::new();
+    };
+    let mut output = Vec::new();
+    let mut pending_space = false;
+    for (index, node) in fragment.nodes.iter().enumerate() {
+        if index < first || index > last {
+            continue;
+        }
+        if matches!(node, Node::Text(text) if text.raw.trim().is_empty()) {
+            pending_space = true;
+            continue;
+        }
+        if pending_space
+            && !matches!(output.last(), Some(TemplateNode::Space))
+            && !output.is_empty()
+        {
+            output.push(TemplateNode::Space);
+        }
+        pending_space = false;
+        output.push(TemplateNode::Node(node));
+    }
+    output
 }
 
 fn access(parent: &str, index: usize, root: bool) -> String {
@@ -673,7 +717,7 @@ fn expression_source<'a>(
 }
 
 fn text_template(
-    nodes: &[&Node],
+    nodes: &[TemplateNode<'_>],
     state_vars: &BTreeSet<String>,
     source: &str,
     client: bool,
@@ -681,8 +725,9 @@ fn text_template(
     let mut output = String::new();
     for node in nodes {
         match node {
-            Node::Text(text) => output.push_str(&escape_template(&text.data)),
-            Node::ExpressionTag(tag) => {
+            TemplateNode::Space => output.push(' '),
+            TemplateNode::Node(Node::Text(text)) => output.push_str(&escape_template(&text.data)),
+            TemplateNode::Node(Node::ExpressionTag(tag)) => {
                 let mut expression = expression_source(source, &tag.expression).to_string();
                 if client {
                     expression = rewrite_state_expression(&expression, state_vars)?;
@@ -961,20 +1006,21 @@ fn render_ssr_fragment(
 ) -> std::result::Result<String, String> {
     let nodes = significant_nodes(fragment);
     let mut output = String::new();
-    for node in nodes {
-        match node {
-            Node::Text(text) => output.push_str(&escape_template(&text.raw)),
-            Node::Comment(comment) => {
+    for template_node in nodes {
+        match template_node {
+            TemplateNode::Space => output.push(' '),
+            TemplateNode::Node(Node::Text(text)) => output.push_str(&escape_template(&text.raw)),
+            TemplateNode::Node(Node::Comment(comment)) => {
                 output.push_str(&format!("<!--{}-->", escape_template(&comment.data)))
             }
-            Node::ExpressionTag(tag) => output.push_str(&format!(
+            TemplateNode::Node(Node::ExpressionTag(tag)) => output.push_str(&format!(
                 "${{$.escape({})}}",
                 expression_source(source, &tag.expression)
             )),
-            Node::RegularElement(element) => output.push_str(&render_ssr_element(
-                element, state_vars, scope_hash, selectors, source,
-            )?),
-            _ => {
+            TemplateNode::Node(Node::RegularElement(element)) => output.push_str(
+                &render_ssr_element(element, state_vars, scope_hash, selectors, source)?,
+            ),
+            TemplateNode::Node(node) => {
                 return Err(format!(
                     "Svelte template construct `{}` is not yet supported",
                     node_name(node)
@@ -1373,6 +1419,26 @@ let count: number = $state(0);
         .unwrap_err()
         .to_string();
         assert!(error.contains("complex CSS selector"), "{error}");
+    }
+
+    #[test]
+    fn collapses_inter_element_whitespace_for_hydration_positions() {
+        let source = "<script>let count = $state(0);</script>\n\n<div>\n  <h1>Hello</h1>\n  <button onclick={() => count += 1}>count: {count}</button>\n</div>\n";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("<div><h1>Hello</h1> <button"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.code.contains("$.sibling($.child(el_1), 2)"),
+            "{}",
+            result.code
+        );
     }
 
     #[test]
