@@ -171,7 +171,7 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
         )
         .map_err(error)?;
         format!(
-            "import * as $ from 'svelte/internal/server';\n{}\nexport default function {component}($$renderer) {{\n{}\n\t$$renderer.push(`{}`);\n}}\n",
+            "import * as $ from 'svelte/internal/server';\n{}\nexport default function ($$renderer) {{\n{}\n\t$$renderer.push(`{}`);\n}}\n",
             script.server_imports,
             indent(&script.server),
             body
@@ -179,7 +179,7 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
     } else {
         let mut client = ClientCodegen::new(&state_vars, &scope_hash, &selectors, &request.source);
         let template = client
-            .compile_fragment(&root_ast.fragment, "fragment", true)
+            .compile_fragment(&root_ast.fragment, "$$fragment", true)
             .map_err(error)?;
         if template.trim().is_empty() {
             return Err(error("component template is empty".into()));
@@ -191,13 +191,11 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
             "var $$root = $.from_html(`{}`, 1);\n\n",
             escape_template(&template)
         ));
-        output.push_str(&format!(
-            "export default function {component}($$anchor) {{\n"
-        ));
+        output.push_str(&format!("export default function ($$anchor) {{\n"));
         output.push_str(&indent(&script.client));
-        output.push_str("\tvar fragment = $$root();\n");
+        output.push_str("\tvar $$fragment = $$root();\n");
         output.push_str(&client.operations);
-        output.push_str("\t$.append($$anchor, fragment);\n}\n");
+        output.push_str("\t$.append($$anchor, $$fragment);\n}\n");
         output
     };
     let css = if scoped_css.trim().is_empty() {
@@ -1821,6 +1819,27 @@ let count: number = $state(0);
     }
 
     #[test]
+    fn generated_names_do_not_shadow_imported_utilities() {
+        let source = "<script>import { fragment } from './util.js';</script><p>{fragment()}</p>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("var $$fragment = $$root()"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.code.contains("${(fragment()) ?? ''}"),
+            "{}",
+            result.code
+        );
+        assert!(!result.code.contains("function App("), "{}", result.code);
+    }
+
+    #[test]
     fn component_script_imports_are_hoisted() {
         let source = "<script>import { format } from './util.js'; let count = $state(0);</script><p>{format(count)}</p>";
         let result = compile_svelte_core(
@@ -1964,7 +1983,7 @@ let count: number = $state(0);
             result.code
         );
         assert!(
-            result.code.contains("var fragment = $$root()"),
+            result.code.contains("var $$fragment = $$root()"),
             "{}",
             result.code
         );
