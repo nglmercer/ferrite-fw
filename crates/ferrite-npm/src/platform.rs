@@ -2,6 +2,8 @@
 use crate::Lockfile;
 use ferrite_core::{FerriteError, Result};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
+use std::path::Path;
 /// npm's target names; explicit values permit deterministic cross-platform replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallPlatform {
@@ -36,17 +38,82 @@ impl InstallPlatform {
 
 #[cfg(target_os = "linux")]
 fn host_linux_libc() -> &'static str {
-    for executable in ["/bin/sh", "/usr/bin/env", "/bin/bash"] {
-        if let Ok(bytes) = std::fs::read(executable) {
-            if let Some(libc) = elf_interpreter(&bytes).and_then(libc_from_interpreter) {
-                return libc;
-            }
+    for executable in ["/bin/sh", "/usr/bin/env", "/bin/bash", "/proc/1/exe"] {
+        if let Some(libc) = read_elf_head(executable)
+            .ok()
+            .as_deref()
+            .and_then(elf_interpreter)
+            .and_then(libc_from_interpreter)
+        {
+            return libc;
         }
+    }
+    for directory in ["/bin", "/usr/bin", "/sbin", "/usr/sbin"] {
+        if let Some(libc) = libc_from_executables_in(directory) {
+            return libc;
+        }
+    }
+    if let Some(libc) = libc_from_installed_loader() {
+        return libc;
     }
     if cfg!(target_env = "musl") {
         "musl"
     } else {
         "glibc"
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_elf_head(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(64 * 1024)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn libc_from_executables_in(directory: impl AsRef<Path>) -> Option<&'static str> {
+    let mut entries = std::fs::read_dir(directory)
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries.into_iter().take(512) {
+        if let Some(libc) = read_elf_head(entry.path())
+            .ok()
+            .as_deref()
+            .and_then(elf_interpreter)
+            .and_then(libc_from_interpreter)
+        {
+            return Some(libc);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn libc_from_installed_loader() -> Option<&'static str> {
+    let glibc_loaders = [
+        "/lib64/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-x86-64.so.2",
+        "/lib/ld-linux.so.2",
+        "/lib/ld-linux-aarch64.so.1",
+        "/lib/ld-linux-armhf.so.3",
+    ];
+    let musl_loaders = [
+        "/lib/ld-musl-x86_64.so.1",
+        "/lib64/ld-musl-x86_64.so.1",
+        "/lib/ld-musl-aarch64.so.1",
+        "/lib/ld-musl-armhf.so.1",
+    ];
+    if glibc_loaders.iter().any(|path| Path::new(path).exists()) {
+        Some("glibc")
+    } else if musl_loaders.iter().any(|path| Path::new(path).exists()) {
+        Some("musl")
+    } else {
+        None
     }
 }
 
