@@ -184,6 +184,19 @@ impl Config {
                                     ));
                                 }
                             }
+                            Some("rust") => match framework {
+                                crate::frameworks::compiler_host::Framework::Vue => Arc::new(
+                                    crate::frameworks::native_vue::NativeVueCompilerHost::new(
+                                        resolved.root.clone(),
+                                        resolved.lockfile(),
+                                    )?,
+                                ),
+                                crate::frameworks::compiler_host::Framework::Svelte => {
+                                    return Err(ferrite_core::FerriteError::Config(
+                                        "Rust-native Svelte compilation is not yet implemented; use framework.compiler_host = \"embedded\" for Svelte".into(),
+                                    ));
+                                }
+                            },
                             _ => Arc::new(
                                 crate::frameworks::compiler_host::NodeCompilerHost::new(
                                     resolved.root.clone(),

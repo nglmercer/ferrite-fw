@@ -162,6 +162,7 @@ fn transform_js_like_with_refresh(
         options.jsx.jsx_plugin = true;
     }
     options.jsx.development = options.jsx.jsx_plugin && request.development;
+    options.typescript.only_remove_type_imports = request.typescript_only_remove_type_imports;
     options.jsx.runtime = if request.jsx_runtime == "classic" {
         JsxRuntime::Classic
     } else {

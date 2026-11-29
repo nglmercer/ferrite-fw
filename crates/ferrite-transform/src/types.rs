@@ -129,6 +129,8 @@ pub struct TransformRequest {
     pub jsx_fragment: Option<String>,
     /// Enable development helpers (JSX dev, refresh preamble hooks).
     pub development: bool,
+    /// Preserve value imports even when the transformed module only uses them in type positions.
+    pub typescript_only_remove_type_imports: bool,
 }
 
 impl TransformRequest {
@@ -182,6 +184,7 @@ impl TransformRequest {
             jsx_factory: None,
             jsx_fragment: None,
             development: true,
+            typescript_only_remove_type_imports: false,
         }
     }
 }

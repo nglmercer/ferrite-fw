@@ -141,6 +141,14 @@ pub const VUE_EMBEDDED: CompilerProfile = CompilerProfile {
     requires_explicit_enable: false,
     conformance_fixture: "embedded_vue::official_browser_compiler_client_and_server",
 };
+pub const VUE_RUST: CompilerProfile = CompilerProfile {
+    host: "rust",
+    framework_version: "3.5.22",
+    client: Support::Experimental,
+    server: Support::Experimental,
+    requires_explicit_enable: true,
+    conformance_fixture: "native_vue::compiles_client_component_without_javascript_runtime",
+};
 pub const SVELTE_NODE: CompilerProfile = CompilerProfile {
     host: "node",
     framework_version: "5.39.6",
@@ -197,7 +205,7 @@ pub const FRAMEWORKS: &[FrameworkDescriptor] = &[
         name: "vue",
         extensions: &["vue"],
         template_variants: crate::scaffold::VUE_TEMPLATES,
-        compiler_profiles: &[VUE_EMBEDDED, VUE_NODE],
+        compiler_profiles: &[VUE_EMBEDDED, VUE_RUST, VUE_NODE],
         compiler_package: Some("vue/compiler-sfc"),
         client: Support::Experimental,
         ssr: Support::Experimental,

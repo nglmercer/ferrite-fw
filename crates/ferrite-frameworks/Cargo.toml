@@ -21,6 +21,10 @@ oxc_sourcemap = { workspace = true }
 ferrite-runtime = { workspace = true, optional = true }
 
 url = { workspace = true }
+verter_core = "=0.0.1-beta.1"
+# verter_core beta.1 is source-incompatible with later verter_span betas; keep its transitive pin unified.
+verter_span = "=0.0.1-beta.1"
+verter_oxc_allocator = { package = "oxc_allocator", version = "=0.117.0" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "=1.1.5", features = ["fs"] }

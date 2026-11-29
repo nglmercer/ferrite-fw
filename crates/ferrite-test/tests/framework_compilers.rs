@@ -1457,16 +1457,16 @@ async fn generated_vue_ssr_dev_graph_updates_and_recovers() {
 }
 
 #[cfg(feature = "rquickjs")]
-async fn generated_vue_dev_browser(kind: ferrite_e2e::BrowserKind) {
+async fn generated_vue_dev_browser(kind: ferrite_e2e::BrowserKind, compiler_host: &str) {
     for language in ["js", "ts"] {
         let mut generated = ferrite::frameworks::scaffold::vue_ssr_files(
             "generated-dev-browser",
             language,
-            "embedded",
+            compiler_host,
             "rquickjs",
         )
         .unwrap();
-        if language == "ts" {
+        if language == "ts" && compiler_host == "embedded" {
             generated.insert(
                 "src/leaf.ts".into(),
                 "export interface Props { label?: string }\n".into(),
@@ -1603,7 +1603,7 @@ async fn generated_vue_dev_browser(kind: ferrite_e2e::BrowserKind) {
             "{:?}",
             page.console_messages()
         );
-        if language == "ts" {
+        if language == "ts" && compiler_host == "embedded" {
             assert!(page.evaluate::<bool>("fetch('/src/App.vue').then(r => r.text()).then(code => code.includes('type: String'))").await.unwrap());
             // Only the transitive type input changes: the component is untouched.
             std::fs::write(
@@ -1782,14 +1782,21 @@ async fn generated_vue_dev_browser(kind: ferrite_e2e::BrowserKind) {
 #[tokio::test]
 #[ignore = "real registry, embedded Vue compiler and Chromium; generated SSR watcher acceptance"]
 async fn generated_vue_dev_ssr_chromium() {
-    generated_vue_dev_browser(ferrite_e2e::BrowserKind::Chromium).await;
+    generated_vue_dev_browser(ferrite_e2e::BrowserKind::Chromium, "embedded").await;
+}
+
+#[cfg(feature = "rquickjs")]
+#[tokio::test]
+#[ignore = "real registry, Rust-native Vue compiler and Chromium; generated SSR watcher acceptance"]
+async fn generated_vue_native_dev_ssr_chromium() {
+    generated_vue_dev_browser(ferrite_e2e::BrowserKind::Chromium, "rust").await;
 }
 
 #[cfg(feature = "rquickjs")]
 #[tokio::test]
 #[ignore = "real registry, embedded Vue compiler and Firefox; generated SSR watcher acceptance"]
 async fn generated_vue_dev_ssr_firefox() {
-    generated_vue_dev_browser(ferrite_e2e::BrowserKind::Firefox).await;
+    generated_vue_dev_browser(ferrite_e2e::BrowserKind::Firefox, "embedded").await;
 }
 
 #[cfg(feature = "rquickjs")]
