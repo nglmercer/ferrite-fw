@@ -335,6 +335,9 @@ fn strip_default_export(code: &mut String, filename: &Path) -> Result<()> {
     if code[end..].starts_with(';') {
         end += 1;
     }
+    if code[end..].starts_with("\n") {
+        end += 1;
+    }
     code.replace_range(index..end, "");
     Ok(())
 }
