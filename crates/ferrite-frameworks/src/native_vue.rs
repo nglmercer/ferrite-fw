@@ -329,7 +329,13 @@ fn strip_default_export(code: &mut String, filename: &Path) -> Result<()> {
             filename.display()
         )));
     };
-    code.truncate(index);
+    let mut end = index + EXPORT.len();
+    let whitespace = code[end..].len() - code[end..].trim_start().len();
+    end += whitespace;
+    if code[end..].starts_with(';') {
+        end += 1;
+    }
+    code.replace_range(index..end, "");
     Ok(())
 }
 
@@ -413,9 +419,10 @@ mod tests {
     }
 
     #[test]
-    fn strips_only_trailing_default_export() {
-        let mut code = "const __sfc__ = {};\nexport default __sfc__;\n".into();
+    fn strips_default_export_without_discarding_following_script_exports() {
+        let mut code =
+            "const __sfc__ = {};\nexport default __sfc__;\nexport const answer = 42;\n".into();
         strip_default_export(&mut code, Path::new("App.vue")).unwrap();
-        assert_eq!(code, "const __sfc__ = {};\n");
+        assert_eq!(code, "const __sfc__ = {};\nexport const answer = 42;\n");
     }
 }
