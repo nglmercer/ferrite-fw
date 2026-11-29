@@ -722,9 +722,15 @@ impl<'a> ClientCodegen<'a> {
         }
         if let Some(variable) = &variable {
             for (name, expression) in dynamic_attributes {
-                self.operations.push_str(&format!(
-                    "\t$.template_effect(() => $.set_attribute({variable}, {name:?}, {expression}));\n"
-                ));
+                if let Some(property) = boolean_attribute_property(&name) {
+                    self.operations.push_str(&format!(
+                        "\t$.template_effect(() => {{ {variable}.{property} = {expression}; }});\n"
+                    ));
+                } else {
+                    self.operations.push_str(&format!(
+                        "\t$.template_effect(() => $.set_attribute({variable}, {name:?}, {expression}));\n"
+                    ));
+                }
             }
             for attribute in element.attributes.iter() {
                 match attribute {
@@ -822,6 +828,44 @@ fn access(parent: &str, index: usize, root: bool) -> String {
     } else {
         format!("$.sibling({first}, {index})")
     }
+}
+
+fn boolean_attribute_property(name: &str) -> Option<&'static str> {
+    match name {
+        "allowfullscreen" => Some("allowFullscreen"),
+        "async" => Some("async"),
+        "autofocus" => Some("autofocus"),
+        "autoplay" => Some("autoplay"),
+        "checked" => Some("checked"),
+        "controls" => Some("controls"),
+        "default" => Some("default"),
+        "disabled" => Some("disabled"),
+        "formnovalidate" => Some("formNoValidate"),
+        "indeterminate" => Some("indeterminate"),
+        "inert" => Some("inert"),
+        "ismap" => Some("isMap"),
+        "loop" => Some("loop"),
+        "multiple" => Some("multiple"),
+        "muted" => Some("muted"),
+        "nomodule" => Some("noModule"),
+        "novalidate" => Some("noValidate"),
+        "open" => Some("open"),
+        "playsinline" => Some("playsInline"),
+        "readonly" => Some("readOnly"),
+        "required" => Some("required"),
+        "reversed" => Some("reversed"),
+        "seamless" => Some("seamless"),
+        "selected" => Some("selected"),
+        "webkitdirectory" => Some("webkitdirectory"),
+        "defer" => Some("defer"),
+        "disablepictureinpicture" => Some("disablePictureInPicture"),
+        "disableremoteplayback" => Some("disableRemotePlayback"),
+        _ => None,
+    }
+}
+
+fn is_boolean_attribute(name: &str) -> bool {
+    boolean_attribute_property(name).is_some()
 }
 
 fn attribute_is_dynamic(value: &AttributeValueKind) -> bool {
@@ -1607,9 +1651,14 @@ fn render_ssr_element(
                         );
                     }
                     output.push_str(&format!(
-                        "${{$.attr('{}', {})}}",
+                        "${{$.attr('{}', {}{})}}",
                         named.name,
-                        expression_source(source, &tag.expression)
+                        expression_source(source, &tag.expression),
+                        if is_boolean_attribute(&named.name) {
+                            ", true"
+                        } else {
+                            ""
+                        }
                     ));
                 }
                 AttributeValueKind::Boolean(false) => {}
@@ -2062,6 +2111,31 @@ let count: number = $state(0);
                 .contains("${$.attr('data-label', `value ${(id)}`)}"),
             "{}",
             server.code
+        );
+
+        let boolean_source =
+            "<script>let disabled = $state(false);</script><button disabled={disabled}>x</button>";
+        let boolean = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, boolean_source),
+        )
+        .unwrap();
+        assert!(
+            boolean.code.contains("el_1.disabled = $.get(disabled)"),
+            "{}",
+            boolean.code
+        );
+        let boolean_server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, boolean_source),
+        )
+        .unwrap();
+        assert!(
+            boolean_server
+                .code
+                .contains("$.attr('disabled', disabled, true)"),
+            "{}",
+            boolean_server.code
         );
     }
 
