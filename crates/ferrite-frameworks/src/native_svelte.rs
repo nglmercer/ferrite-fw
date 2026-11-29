@@ -642,9 +642,12 @@ impl<'a> ClientCodegen<'a> {
                 _ => return Err("spread, bind, class, style, transition, animation, action, and attachment directives are not yet supported".into()),
             }
         }
-        if !has_dynamic_class
-            && element_matches_simple_selectors(element, self.selectors, class_value.as_deref())
-        {
+        let matches_scope = if element_has_dynamic_attribute(element, "id") {
+            element_matches_dynamic_id_selectors(element, self.selectors, class_value.as_deref())
+        } else {
+            element_matches_simple_selectors(element, self.selectors, class_value.as_deref())
+        };
+        if !has_dynamic_class && matches_scope {
             if class_value.is_none() {
                 html.push_str(&format!(" class=\"{}\"", self.scope_hash));
             } else {
@@ -1777,9 +1780,12 @@ fn render_ssr_element(
             return Err("advanced attributes are not yet supported".into());
         }
     }
-    if !has_dynamic_class
-        && element_matches_simple_selectors(element, selectors, class_value.as_deref())
-    {
+    let matches_scope = if element_has_dynamic_attribute(element, "id") {
+        element_matches_dynamic_id_selectors(element, selectors, class_value.as_deref())
+    } else {
+        element_matches_simple_selectors(element, selectors, class_value.as_deref())
+    };
+    if !has_dynamic_class && matches_scope {
         if let Some(class_value) = class_value {
             let needle = format!(" class=\"{}\"", escape_template(&escape_attr(&class_value)));
             let replacement = format!(
@@ -1886,24 +1892,27 @@ fn element_matches_simple_selectors(
     })
 }
 
-fn element_matches_dynamic_class_selectors(element: &RegularElement, selectors: &[String]) -> bool {
-    let id_value = element.attributes.iter().find_map(|attribute| {
-        if let Attribute::Attribute(named) = attribute {
-            if &*named.name == "id" {
-                return attribute_text(&named.value);
-            }
-        }
-        None
-    });
-    selectors.iter().any(|selector| {
-        simple_selector_matches_dynamic_class(element, selector, id_value.as_deref())
+fn element_has_dynamic_attribute(element: &RegularElement, name: &str) -> bool {
+    element.attributes.iter().any(|attribute| {
+        matches!(attribute, Attribute::Attribute(named)
+            if named.name.eq_ignore_ascii_case(name) && attribute_is_dynamic(&named.value))
     })
 }
 
-fn simple_selector_matches_dynamic_class(
+fn element_matches_dynamic_id_selectors(
+    element: &RegularElement,
+    selectors: &[String],
+    class_value: Option<&str>,
+) -> bool {
+    selectors
+        .iter()
+        .any(|selector| simple_selector_matches_dynamic_id(element, selector, class_value))
+}
+
+fn simple_selector_matches_dynamic_id(
     element: &RegularElement,
     selector: &str,
-    id_value: Option<&str>,
+    class_value: Option<&str>,
 ) -> bool {
     let mut rest = selector.trim();
     let type_end = rest
@@ -1925,7 +1934,63 @@ fn simple_selector_matches_dynamic_class(
             .find(|char| char == '.' || char == '#')
             .unwrap_or(rest.len());
         let name = &rest[..end];
-        if name.is_empty() || (id && id_value != Some(name)) {
+        if name.is_empty() {
+            return false;
+        }
+        if class {
+            let classes = class_value
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            if !classes.contains(&name) {
+                return false;
+            }
+        }
+        rest = &rest[end..];
+    }
+    true
+}
+
+fn element_matches_dynamic_class_selectors(element: &RegularElement, selectors: &[String]) -> bool {
+    let id_value = element.attributes.iter().find_map(|attribute| {
+        if let Attribute::Attribute(named) = attribute {
+            if &*named.name == "id" {
+                return attribute_text(&named.value);
+            }
+        }
+        None
+    });
+    selectors.iter().any(|selector| {
+        simple_selector_matches_dynamic_class(element, selector, id_value.as_deref())
+    })
+}
+
+fn simple_selector_matches_dynamic_class(
+    element: &RegularElement,
+    selector: &str,
+    _id_value: Option<&str>,
+) -> bool {
+    let mut rest = selector.trim();
+    let type_end = rest
+        .find(|char| char == '.' || char == '#')
+        .unwrap_or(rest.len());
+    let tag = &rest[..type_end];
+    if !tag.is_empty() && tag != "*" && tag != &*element.name {
+        return false;
+    }
+    rest = &rest[type_end..];
+    while !rest.is_empty() {
+        let class = rest.starts_with('.');
+        let id = rest.starts_with('#');
+        if !class && !id {
+            return false;
+        }
+        rest = &rest[1..];
+        let end = rest
+            .find(|char| char == '.' || char == '#')
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() {
             return false;
         }
         rest = &rest[end..];
@@ -2780,5 +2845,25 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             "{}",
             server.code
         );
+    }
+    #[test]
+    fn dynamic_id_keeps_scoped_css_class() {
+        let source = "<script>let id = $state('closed');</script><div id={id}>x</div><style>#closed { display: none; }</style>";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            client.code.contains("<div class=\"svelte-"),
+            "{}",
+            client.code
+        );
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(server.code.contains(" class=\"svelte-"), "{}", server.code);
     }
 }
