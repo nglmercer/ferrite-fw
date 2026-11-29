@@ -748,7 +748,7 @@ impl<'a> ClientCodegen<'a> {
                         String::new()
                     };
                     self.operations.push_str(&format!(
-                        "\t$.template_effect(() => $.set_class({variable}, 1, $.clsx({expression}){hash}));\n"
+                        "\t$.template_effect(() => $.set_class({variable}, {variable} instanceof SVGElement ? 0 : 1, $.clsx({expression}){hash}));\n"
                     ));
                 } else if name == "value" {
                     self.operations.push_str(&format!(
@@ -2717,9 +2717,9 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         )
         .unwrap();
         assert!(
-            client
-                .code
-                .contains("$.set_class(el_1, 1, $.clsx($.get(cls))"),
+            client.code.contains(
+                "$.set_class(el_1, el_1 instanceof SVGElement ? 0 : 1, $.clsx($.get(cls))"
+            ),
             "{}",
             client.code
         );
@@ -2865,5 +2865,21 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         )
         .unwrap();
         assert!(server.code.contains(" class=\"svelte-"), "{}", server.code);
+    }
+    #[test]
+    fn dynamic_svg_class_uses_namespace_aware_class_mode() {
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let cls = $state('on');</script><svg><circle class={cls}/></svg>",
+            ),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("instanceof SVGElement ? 0 : 1"),
+            "{}",
+            result.code
+        );
     }
 }
