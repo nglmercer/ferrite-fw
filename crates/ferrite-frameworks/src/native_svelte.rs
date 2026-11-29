@@ -337,13 +337,7 @@ fn prepare_script(
                         filename.display()
                     )));
                 }
-                let proxied = call.arguments.first().is_some_and(|argument| {
-                    matches!(
-                        argument,
-                        oxc_ast::ast::Argument::ObjectExpression(_)
-                            | oxc_ast::ast::Argument::ArrayExpression(_)
-                    )
-                });
+                let proxied = !call.arguments.is_empty();
                 accepted.push(AcceptedStateCall {
                     start: callee.span.start as usize,
                     open,
@@ -379,9 +373,7 @@ fn prepare_script(
     let mut cursor = 0;
     for call in accepted {
         state_vars.insert(call.name.clone());
-        if call.proxied {
-            proxied_states.insert(call.name);
-        }
+        proxied_states.insert(call.name);
         let inner = &stripped[call.open + 1..call.close];
         client.push_str(&stripped[cursor..call.start]);
         if call.proxied {
@@ -1770,7 +1762,11 @@ let count: number = $state(0);
         let result =
             compile_svelte_core(Path::new("/project"), request(CompileTarget::Client, APP))
                 .unwrap();
-        assert!(result.code.contains("$.state(0)"), "{}", result.code);
+        assert!(
+            result.code.contains("$.state($.proxy(0))"),
+            "{}",
+            result.code
+        );
         assert!(
             result.code.contains("$.template_effect(() => $.set_text"),
             "{}",
@@ -1784,7 +1780,7 @@ let count: number = $state(0);
         assert!(
             result
                 .code
-                .contains("addEventListener(\"click\", function (...$$args) { (() => $.set(count, $.get(count) + (1)))?.apply(this, $$args); })"),
+                .contains("addEventListener(\"click\", function (...$$args) { (() => $.set(count, $.get(count) + (1), true))?.apply(this, $$args); })"),
             "{}",
             result.code
         );
@@ -1917,7 +1913,7 @@ let count: number = $state(0);
         )
         .unwrap();
         assert!(
-            result.code.contains("$.state(\"8\" / 2)"),
+            result.code.contains("$.state($.proxy(\"8\" / 2))"),
             "{}",
             result.code
         );
@@ -1958,7 +1954,11 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             request(CompileTarget::Client, source),
         )
         .unwrap();
-        assert!(result.code.contains("$.state(/[(]/)"), "{}", result.code);
+        assert!(
+            result.code.contains("$.state($.proxy(/[(]/))"),
+            "{}",
+            result.code
+        );
     }
 
     #[test]
@@ -1971,7 +1971,7 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         )
         .unwrap();
         assert!(
-            result.code.contains("$.state(/[{(]+\\/text/)"),
+            result.code.contains("$.state($.proxy(/[{(]+\\/text/))"),
             "{}",
             result.code
         );
@@ -2008,6 +2008,19 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             "{}",
             array.code
         );
+        let calculated = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let items = $state([1].slice());</script><p>{items.length}</p>",
+            ),
+        )
+        .unwrap();
+        assert!(
+            calculated.code.contains("$.state($.proxy([1].slice()))"),
+            "{}",
+            calculated.code
+        );
     }
 
     #[test]
@@ -2020,7 +2033,11 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             ),
         )
         .unwrap();
-        assert!(spaced.code.contains("$.state(0)"), "{}", spaced.code);
+        assert!(
+            spaced.code.contains("$.state($.proxy(0))"),
+            "{}",
+            spaced.code
+        );
         let empty = compile_svelte_core(
             Path::new("/project"),
             request(
@@ -2197,7 +2214,9 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         )
         .unwrap();
         assert!(
-            result.code.contains("$.set(count, $.get(count) + (1))"),
+            result
+                .code
+                .contains("$.set(count, $.get(count) + (1), true)"),
             "{}",
             result.code
         );
