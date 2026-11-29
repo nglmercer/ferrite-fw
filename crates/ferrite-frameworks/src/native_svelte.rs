@@ -258,19 +258,44 @@ fn prepare_script(
     let declaration =
         Regex::new(r"(?s)(?:let|const|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[^=;]+)?=\s*$")
             .unwrap();
+    let calls = find_state_calls(raw)
+        .map_err(|message| FerriteError::Build(format!("{}: {message}", filename.display())))?;
     let mut state_vars = BTreeSet::new();
     let mut client = String::with_capacity(raw.len());
     let mut server = String::with_capacity(raw.len());
     let mut cursor = 0;
-    for index in find_code_token(raw, "$state(") {
-        if let Some(captures) = declaration.captures(&raw[..index]) {
+    for call in calls {
+        if call.depth != 0 {
+            return Err(FerriteError::Build(format!(
+                "{}: `$state` declarations must be top-level component variables in the Rust-native compiler",
+                filename.display()
+            )));
+        }
+        if let Some(captures) = declaration.captures(&raw[..call.start]) {
             state_vars.insert(captures[1].to_string());
         }
-        client.push_str(&raw[cursor..index]);
-        client.push_str("$.state(");
-        server.push_str(&raw[cursor..index]);
-        server.push('(');
-        cursor = index + "$state(".len();
+        let inner = &raw[call.open + 1..call.close];
+        let object_literal = inner.trim_start().starts_with('{');
+        client.push_str(&raw[cursor..call.start]);
+        if object_literal {
+            client.push_str("$.state($.proxy(");
+        } else {
+            client.push_str("$.state(");
+        }
+        client.push_str(inner);
+        if object_literal {
+            client.push(')');
+        }
+        client.push(')');
+        server.push_str(&raw[cursor..call.start]);
+        if inner.trim().is_empty() {
+            server.push_str("(void 0)");
+        } else {
+            server.push('(');
+            server.push_str(inner);
+            server.push(')');
+        }
+        cursor = call.close + 1;
     }
     client.push_str(&raw[cursor..]);
     server.push_str(&raw[cursor..]);
@@ -306,13 +331,21 @@ fn strip_typescript(code: String, typescript: bool, filename: &Path) -> Result<S
     Ok(compiler.transform(request)?.code)
 }
 
-fn find_code_token(source: &str, token: &str) -> Vec<usize> {
+#[derive(Debug)]
+struct StateCall {
+    start: usize,
+    open: usize,
+    close: usize,
+    depth: usize,
+}
+
+fn find_state_calls(source: &str) -> std::result::Result<Vec<StateCall>, String> {
     let bytes = source.as_bytes();
-    let token = token.as_bytes();
     let mut result = Vec::new();
     let mut index = 0;
     let mut quote = None;
-    while index + token.len() <= bytes.len() {
+    let mut depth = 0usize;
+    while index < bytes.len() {
         let byte = bytes[index];
         if let Some(active) = quote {
             if byte == b'\\' {
@@ -344,14 +377,93 @@ fn find_code_token(source: &str, token: &str) -> Vec<usize> {
             index += 2;
             continue;
         }
-        if bytes[index..].starts_with(token) {
-            result.push(index);
-            index += token.len();
-        } else {
+        if byte == b'{' {
+            depth += 1;
             index += 1;
+            continue;
         }
+        if byte == b'}' {
+            depth = depth.saturating_sub(1);
+            index += 1;
+            continue;
+        }
+        if bytes[index..].starts_with(b"$state") {
+            let before = index.checked_sub(1).and_then(|at| bytes.get(at)).copied();
+            let after = bytes.get(index + 6).copied();
+            let identifier = |byte: Option<u8>| {
+                byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+            };
+            if !identifier(before) && !identifier(after) {
+                let mut open = index + 6;
+                while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
+                    open += 1;
+                }
+                if bytes.get(open) == Some(&b'(') {
+                    let close = find_matching_paren(source, open)?;
+                    result.push(StateCall {
+                        start: index,
+                        open,
+                        close,
+                        depth,
+                    });
+                    index = close + 1;
+                    continue;
+                }
+            }
+        }
+        index += 1;
     }
-    result
+    Ok(result)
+}
+
+fn find_matching_paren(source: &str, open: usize) -> std::result::Result<usize, String> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    let mut quote = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"' | b'`') {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            index += 2;
+            continue;
+        }
+        if byte == b'(' {
+            depth += 1;
+        } else if byte == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Ok(index);
+            }
+        }
+        index += 1;
+    }
+    Err("unclosed `$state` call".into())
 }
 
 struct ClientCodegen<'a> {
@@ -1654,6 +1766,52 @@ let count: number = $state(0);
         .unwrap_err()
         .to_string();
         assert!(error.contains("complex CSS selector"), "{error}");
+    }
+
+    #[test]
+    fn object_state_is_proxied_for_property_mutation() {
+        let source = "<script>let count = $state({ value: 0 });</script><button onclick={() => count.value += 1}>{count.value}</button>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("$.state($.proxy({ value: 0 }))"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.code.contains("$.get(count).value += 1"),
+            "{}",
+            result.code
+        );
+    }
+
+    #[test]
+    fn state_call_whitespace_and_empty_values_compile() {
+        let spaced = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let count = $state (0);</script><p>{count}</p>",
+            ),
+        )
+        .unwrap();
+        assert!(spaced.code.contains("$.state(0)"), "{}", spaced.code);
+        let empty = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Server,
+                "<script>let count = $state();</script><p>{count}</p>",
+            ),
+        )
+        .unwrap();
+        assert!(
+            empty.code.contains("let count = (void 0);"),
+            "{}",
+            empty.code
+        );
     }
 
     #[test]
