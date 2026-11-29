@@ -740,6 +740,7 @@ struct StateReference {
     end: usize,
     name: String,
     write: bool,
+    shorthand: bool,
 }
 
 #[derive(Clone)]
@@ -783,8 +784,27 @@ impl<'a> oxc_ast_visit::Visit<'a> for ExpressionVisitor<'_, '_> {
                 end: identifier.span.end as usize,
                 name: identifier.name.to_string(),
                 write,
+                shorthand: false,
             });
         }
+    }
+
+    fn visit_object_property(&mut self, property: &oxc_ast::ast::ObjectProperty<'a>) {
+        if property.shorthand {
+            if let oxc_ast::ast::Expression::Identifier(identifier) = &property.value {
+                if self.unresolved_state(identifier) {
+                    self.rewrite.references.push(StateReference {
+                        start: identifier.span.start as usize,
+                        end: identifier.span.end as usize,
+                        name: identifier.name.to_string(),
+                        write: false,
+                        shorthand: true,
+                    });
+                    return;
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_object_property(self, property);
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
@@ -867,6 +887,14 @@ fn analyze_state_expression(
     Ok(visitor.rewrite)
 }
 
+fn state_reference_replacement(reference: &StateReference) -> String {
+    if reference.shorthand {
+        format!("{0}: $.get({0})", reference.name)
+    } else {
+        format!("$.get({})", reference.name)
+    }
+}
+
 fn rewrite_state_expression(
     expression: &str,
     state_vars: &BTreeSet<String>,
@@ -903,6 +931,7 @@ fn rewrite_state_expression(
             end: at(reference.end)?,
             name: reference.name.clone(),
             write: reference.write,
+            shorthand: reference.shorthand,
         });
     }
     // Any write reference that is not the simple left-hand side of a supported
@@ -931,7 +960,7 @@ fn rewrite_state_expression(
             let start = reference.start - base;
             let end = reference.end - base;
             output.push_str(&text[cursor..start]);
-            output.push_str(&format!("$.get({})", reference.name));
+            output.push_str(&state_reference_replacement(reference));
             cursor = end;
         }
         output.push_str(&text[cursor..]);
@@ -964,7 +993,7 @@ fn rewrite_state_expression(
         edits.push((
             reference.start,
             reference.end,
-            format!("$.get({})", reference.name),
+            state_reference_replacement(reference),
         ));
     }
     edits.sort_by_key(|(start, _, _)| *start);
@@ -1012,8 +1041,27 @@ impl<'a> oxc_ast_visit::Visit<'a> for ScriptVisitor<'_, '_> {
                 end: identifier.span.end as usize,
                 name: identifier.name.to_string(),
                 write,
+                shorthand: false,
             });
         }
+    }
+
+    fn visit_object_property(&mut self, property: &oxc_ast::ast::ObjectProperty<'a>) {
+        if property.shorthand {
+            if let oxc_ast::ast::Expression::Identifier(identifier) = &property.value {
+                if self.resolved_state(identifier) {
+                    self.rewrite.references.push(StateReference {
+                        start: identifier.span.start as usize,
+                        end: identifier.span.end as usize,
+                        name: identifier.name.to_string(),
+                        write: false,
+                        shorthand: true,
+                    });
+                    return;
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_object_property(self, property);
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
@@ -1135,7 +1183,7 @@ fn rewrite_script_state_references(
             let start = reference.start - base;
             let end = reference.end - base;
             output.push_str(&text[cursor..start]);
-            output.push_str(&format!("$.get({})", reference.name));
+            output.push_str(&state_reference_replacement(reference));
             cursor = end;
         }
         output.push_str(&text[cursor..]);
@@ -1168,7 +1216,7 @@ fn rewrite_script_state_references(
         edits.push((
             reference.start,
             reference.end,
-            format!("$.get({})", reference.name),
+            state_reference_replacement(reference),
         ));
     }
     edits.sort_by_key(|(start, _, _)| *start);
@@ -1606,6 +1654,22 @@ let count: number = $state(0);
         .unwrap_err()
         .to_string();
         assert!(error.contains("complex CSS selector"), "{error}");
+    }
+
+    #[test]
+    fn shorthand_object_state_properties_remain_valid() {
+        let source = "<script>let count = $state(0);</script><p>{JSON.stringify({ count })}</p>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("{ count: $.get(count) }"),
+            "{}",
+            result.code
+        );
+        assert!(!result.code.contains("{ $.get(count) }"), "{}", result.code);
     }
 
     #[test]
