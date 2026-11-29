@@ -166,6 +166,7 @@ fn assemble_output(
         .map(|script| script.code)
         .unwrap_or_else(|| "const __sfc__ = {};\n".into());
     strip_default_export(&mut script, &request.filename)?;
+    let signature_script = script.clone();
     pieces.push(script);
     if let Some(template) = output.template {
         let runtime_imports = template
@@ -211,10 +212,7 @@ fn assemble_output(
             "__sfc__.render = render;\n".into()
         });
     }
-    if request.development && !server {
-        pieces.push(hmr_code(&scope_id, &request.source));
-    }
-    pieces.push("export default __sfc__;\n".into());
+    let has_scoped_styles = output.styles.iter().any(|style| style.scoped);
     let mut css_modules: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     for style in &output.styles {
         let Some((_, module_name)) = style.attrs.iter().find(|(name, _)| name == "module") else {
@@ -245,6 +243,12 @@ fn assemble_output(
             serde_json::to_string(&serde_json::to_string(&css_modules)?)?
         ));
     }
+    if request.development && !server {
+        let signature_seed =
+            serde_json::json!([signature_script, css_modules, has_scoped_styles,]).to_string();
+        pieces.push(hmr_code(&scope_id, &signature_seed));
+    }
+    pieces.push("export default __sfc__;\n".into());
     let css = output
         .styles
         .into_iter()
@@ -375,19 +379,31 @@ mod tests {
     use super::*;
     use crate::compiler_host::CompileTarget;
 
-    fn compile_source(server: bool) -> CompileResult {
+    fn component_source(template_text: &str) -> String {
+        format!("<script setup>\nimport {{ ref }} from 'vue';\nconst count = ref(0);\n</script>\n<template><button id=\"counter\" @click=\"count += 1\">count: {{{{ count }}}}; {template_text}</button></template>\n<style scoped>button {{ color: red; }}</style>\n")
+    }
+
+    fn compile_details(source: String, server: bool, development: bool) -> CompileResult {
         compile_vue_core(
             Path::new("/"),
             CompileRequest {
                 framework: Framework::Vue,
                 filename: PathBuf::from("/src/App.vue"),
-                source: "<script setup>\nimport { ref } from 'vue';\nconst count = ref(0);\n</script>\n<template><button id=\"counter\" @click=\"count += 1\">count: {{ count }}</button></template>\n<style scoped>button { color: red; }</style>\n".into(),
-                target: if server { CompileTarget::Server } else { CompileTarget::Client },
-                development: false,
+                source,
+                target: if server {
+                    CompileTarget::Server
+                } else {
+                    CompileTarget::Client
+                },
+                development,
                 module: false,
             },
         )
         .unwrap()
+    }
+
+    fn compile_source(server: bool) -> CompileResult {
+        compile_details(component_source(""), server, false)
     }
 
     #[test]
@@ -400,6 +416,20 @@ mod tests {
         assert_eq!(result.css.len(), 1);
         assert!(result.css[0].code.contains("[data-v-"));
         assert!(!result.code.contains("__cssModules"));
+    }
+
+    #[test]
+    fn template_edits_do_not_change_hmr_signature() {
+        let first = compile_details(component_source("first"), false, true).code;
+        let second = compile_details(component_source("second"), false, true).code;
+        let signature = |code: &str| {
+            code.split("__sfc__.__ferriteHmrSignature = ")
+                .nth(1)
+                .and_then(|rest| rest.split(';').next())
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(signature(&first), signature(&second));
     }
 
     #[test]
