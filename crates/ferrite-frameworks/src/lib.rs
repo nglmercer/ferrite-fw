@@ -9,6 +9,7 @@ pub mod embedded_svelte;
 #[cfg(feature = "rquickjs")]
 pub mod embedded_vue;
 pub mod hosted;
+pub mod native_svelte;
 pub mod native_vue;
 pub mod react;
 pub mod registry;

@@ -21,6 +21,14 @@ oxc_sourcemap = { workspace = true }
 ferrite-runtime = { workspace = true, optional = true }
 
 url = { workspace = true }
+regex = { workspace = true }
+svelte-syntax = "=0.1.5"
+oxc_allocator = { workspace = true }
+oxc_ast = { workspace = true }
+oxc_ast_visit = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_semantic = { workspace = true }
+oxc_span = { workspace = true }
 verter_core = "=0.0.1-beta.1"
 # verter_core beta.1 is source-incompatible with later verter_span betas; keep its transitive pin unified.
 verter_span = "=0.0.1-beta.1"

@@ -191,11 +191,12 @@ impl Config {
                                         resolved.lockfile(),
                                     )?,
                                 ),
-                                crate::frameworks::compiler_host::Framework::Svelte => {
-                                    return Err(ferrite_core::FerriteError::Config(
-                                        "Rust-native Svelte compilation is not yet implemented; use framework.compiler_host = \"embedded\" for Svelte".into(),
-                                    ));
-                                }
+                                crate::frameworks::compiler_host::Framework::Svelte => Arc::new(
+                                    crate::frameworks::native_svelte::NativeSvelteCompilerHost::new(
+                                        resolved.root.clone(),
+                                        resolved.lockfile(),
+                                    )?,
+                                ),
                             },
                             _ => Arc::new(
                                 crate::frameworks::compiler_host::NodeCompilerHost::new(

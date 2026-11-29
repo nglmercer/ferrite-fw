@@ -241,6 +241,7 @@ impl Ferrite {
                 jsx_factory: self.config.react.factory.clone(),
                 jsx_fragment: self.config.react.fragment.clone(),
                 development: !self.config.is_production,
+                typescript_only_remove_type_imports: false,
             })?;
         let compiled_map = merge_maps(compiled.map, pre_map, compiled.code == pre.code)?;
         let hooked = self

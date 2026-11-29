@@ -1,0 +1,1482 @@
+//! Initial Rust-native Svelte compiler host.
+//!
+//! This is an intentionally small, experimental Svelte 5 subset compiler. It is
+//! implemented in Rust and does not invoke the JavaScript Svelte compiler. It
+//! currently supports single-file components made of static HTML, text
+//! interpolation, simple event-handler expressions, plain scoped CSS selectors,
+//! and top-level `$state` declarations. Unsupported constructs fail explicitly
+//! rather than being compiled incorrectly.
+
+use crate::compiler_host::{
+    selected_compiler_package, CompileRequest, CompileResult, Framework, FrameworkCompiler,
+};
+use async_trait::async_trait;
+use ferrite_core::{FerriteError, ModuleType, Result};
+use ferrite_npm::Lockfile;
+use oxc_ast_visit::Visit as _;
+use oxc_span::GetSpan as _;
+use regex::Regex;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use svelte_syntax::ast::modern::{
+    Attribute, AttributeValue, AttributeValueKind, Fragment, Node, RegularElement,
+};
+
+/// Rust-native Svelte compiler. It compiles inside the Ferrite process without
+/// QuickJS, Node, or an embedded JavaScript compiler bundle.
+pub struct NativeSvelteCompilerHost {
+    root: PathBuf,
+    lock: Lockfile,
+    lock_path: PathBuf,
+    cache_identity: String,
+}
+
+impl NativeSvelteCompilerHost {
+    pub fn new(root: PathBuf, lock_path: PathBuf) -> Result<Self> {
+        let root = root.canonicalize()?;
+        let lock_path = if lock_path.is_absolute() {
+            lock_path
+        } else {
+            root.join(lock_path)
+        };
+        let lock = Lockfile::read(&lock_path)?;
+        let cache_identity = ferrite_core::Hash::of_str(
+            &serde_json::json!({
+                "lock": lock,
+                "host": "native-svelte-rust-subset-v1",
+                "compiler": "ferrite-native-svelte",
+            })
+            .to_string(),
+        )
+        .0;
+        Ok(Self {
+            root,
+            lock,
+            lock_path,
+            cache_identity,
+        })
+    }
+}
+
+#[async_trait]
+impl FrameworkCompiler for NativeSvelteCompilerHost {
+    fn cache_identity(&self) -> String {
+        self.cache_identity.clone()
+    }
+    fn root(&self) -> &Path {
+        &self.root
+    }
+    fn host_kind(&self) -> &'static str {
+        "native"
+    }
+
+    async fn compile(&self, request: CompileRequest) -> Result<CompileResult> {
+        if Lockfile::read(&self.lock_path)? != self.lock {
+            return Err(FerriteError::Build(
+                "compiler dependency graph changed; explicitly recreate the compiler host after installing".into(),
+            ));
+        }
+        if !matches!(request.framework, Framework::Svelte) {
+            return Err(FerriteError::Build(
+                "native compilation currently supports Svelte components only".into(),
+            ));
+        }
+        if request.module {
+            return Err(FerriteError::Build(
+                "Svelte module compilation is not yet supported by the Rust-native compiler".into(),
+            ));
+        }
+        let package =
+            selected_compiler_package(&self.lock, &self.root, &request.filename, "svelte")?;
+        let supported = crate::registry::SVELTE_NODE.framework_version;
+        if package.version != supported {
+            return Err(FerriteError::Build(format!(
+                "svelte@{} native compiler host is unvalidated; this host currently validates {supported}",
+                package.version
+            )));
+        }
+        compile_svelte_core(&self.root, request)
+    }
+}
+
+fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileResult> {
+    let filename = request.filename.clone();
+    let error = |message: String| FerriteError::Build(format!("{}: {message}", filename.display()));
+    let root_ast = svelte_syntax::parse_modern_root(&request.source)
+        .map_err(|parse_error| error(format!("Svelte parse error: {parse_error}")))?;
+    if root_ast.module.is_some() {
+        return Err(error(
+            "module scripts are not yet supported by the Rust-native Svelte compiler".into(),
+        ));
+    }
+    let script_raw = root_ast
+        .instance
+        .as_ref()
+        .map(|script| request.source[script.content_start..script.content_end].to_string())
+        .unwrap_or_default();
+    let script_is_ts = root_ast.instance.as_ref().is_some_and(|script| {
+        script.attributes.iter().any(|attribute| match attribute {
+            Attribute::Attribute(named) => {
+                &*named.name == "lang" && attribute_text(&named.value).as_deref() == Some("ts")
+            }
+            _ => false,
+        })
+    });
+    let scope_hash = format!(
+        "svelte-{}",
+        ferrite_core::Hash::of_str(
+            &request
+                .filename
+                .strip_prefix(root)
+                .unwrap_or(&request.filename)
+                .to_string_lossy()
+        )
+        .short(7)
+    );
+    let styles = root_ast
+        .styles
+        .iter()
+        .map(|style| style.content.styles.to_string())
+        .collect::<Vec<_>>();
+    if styles.len() > 1 {
+        return Err(error("multiple style blocks are not yet supported".into()));
+    }
+    let style = styles.first().cloned().unwrap_or_default();
+    let css_rules = if style.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse_simple_css_rules(&style).map_err(error)?
+    };
+    let selectors = css_rules
+        .iter()
+        .flat_map(|(selector, _)| selector.split(',').map(|part| part.trim().to_string()))
+        .collect::<Vec<_>>();
+    let scoped_css = scope_css_rules(&css_rules, &scope_hash);
+    let script = prepare_script(
+        &script_raw,
+        script_is_ts,
+        &filename,
+        matches!(request.target, crate::compiler_host::CompileTarget::Server),
+    )?;
+    let state_vars = script.state_vars.clone();
+    let server = matches!(request.target, crate::compiler_host::CompileTarget::Server);
+    let component = component_name(&request.filename);
+    let code = if server {
+        let body = render_ssr_fragment(
+            &root_ast.fragment,
+            &state_vars,
+            &scope_hash,
+            &selectors,
+            &request.source,
+        )
+        .map_err(error)?;
+        format!(
+            "import * as $ from 'svelte/internal/server';\n\nexport default function {component}($$renderer) {{\n{}\n\t$$renderer.push(`{}`);\n}}\n",
+            indent(&script.server),
+            body
+        )
+    } else {
+        let mut client = ClientCodegen::new(&state_vars, &scope_hash, &selectors, &request.source);
+        let template = client
+            .compile_fragment(&root_ast.fragment, "fragment", true)
+            .map_err(error)?;
+        if template.trim().is_empty() {
+            return Err(error("component template is empty".into()));
+        }
+        let mut output = String::from("import 'svelte/internal/disclose-version';\nimport * as $ from 'svelte/internal/client';\n\n");
+        output.push_str(&format!(
+            "var root = $.from_html(`{}`, 1);\n\n",
+            escape_template(&template)
+        ));
+        output.push_str(&format!(
+            "export default function {component}($$anchor) {{\n"
+        ));
+        output.push_str(&indent(&script.client));
+        output.push_str("\tvar fragment = root();\n");
+        output.push_str(&client.operations);
+        output.push_str("\t$.append($$anchor, fragment);\n}\n");
+        output
+    };
+    let css = if scoped_css.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![crate::compiler_host::CompileCss {
+            id: "style-0".into(),
+            code: scoped_css,
+            map: None,
+            modules: None,
+        }]
+    };
+    Ok(CompileResult {
+        code,
+        map: None,
+        module_type: ModuleType::Js,
+        css,
+        dependencies: Vec::new(),
+        diagnostics: Vec::new(),
+        compiler_version: format!(
+            "ferrite-native-svelte/0.1 subset svelte/{supported}",
+            supported = crate::registry::SVELTE_NODE.framework_version
+        ),
+    })
+}
+
+struct PreparedScript {
+    client: String,
+    server: String,
+    state_vars: BTreeSet<String>,
+}
+
+fn prepare_script(
+    raw: &str,
+    typescript: bool,
+    filename: &Path,
+    _server: bool,
+) -> Result<PreparedScript> {
+    let unsupported = [
+        "$derived",
+        "$effect",
+        "$props",
+        "$bindable",
+        "$inspect",
+        "$host",
+    ];
+    for token in unsupported {
+        if raw.contains(token) {
+            return Err(FerriteError::Build(format!(
+                "{}: rune `{token}` is not yet supported by the Rust-native Svelte compiler",
+                filename.display()
+            )));
+        }
+    }
+    let state_declaration = Regex::new(
+        r"(?:let|const|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[^=;]+)?=\s*\$state\(",
+    )
+    .unwrap();
+    let declared_states = state_declaration
+        .captures_iter(raw)
+        .map(|captures| captures[1].to_string())
+        .collect::<Vec<_>>();
+    for variable in &declared_states {
+        if count_identifier_occurrences(raw, variable) != 1 {
+            return Err(FerriteError::Build(format!(
+                "{}: state variable `{variable}` is read or written in the component script; Rust-native Svelte currently supports `$state` only when script-side reactive access is not needed",
+                filename.display()
+            )));
+        }
+    }
+    if has_top_level_keyword(raw, "import") || has_top_level_keyword(raw, "export") {
+        return Err(FerriteError::Build(format!(
+            "{}: imports and exports in component scripts are not yet supported by the Rust-native Svelte compiler",
+            filename.display()
+        )));
+    }
+    let declaration =
+        Regex::new(r"(?s)(?:let|const|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[^=;]+)?=\s*$")
+            .unwrap();
+    let mut state_vars = BTreeSet::new();
+    let mut client = String::with_capacity(raw.len());
+    let mut server = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    for index in find_code_token(raw, "$state(") {
+        if let Some(captures) = declaration.captures(&raw[..index]) {
+            state_vars.insert(captures[1].to_string());
+        }
+        client.push_str(&raw[cursor..index]);
+        client.push_str("$.state(");
+        server.push_str(&raw[cursor..index]);
+        server.push('(');
+        cursor = index + "$state(".len();
+    }
+    client.push_str(&raw[cursor..]);
+    server.push_str(&raw[cursor..]);
+    let client = strip_typescript(client, typescript, filename)?;
+    let server = strip_typescript(server, typescript, filename)?;
+    Ok(PreparedScript {
+        client,
+        server,
+        state_vars,
+    })
+}
+
+fn has_top_level_keyword(source: &str, keyword: &str) -> bool {
+    source.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with(&format!("{keyword} "))
+            || line.starts_with(&format!("{keyword}\t"))
+            || line.starts_with(&format!("{keyword}{{"))
+    })
+}
+
+fn strip_typescript(code: String, typescript: bool, filename: &Path) -> Result<String> {
+    if !typescript {
+        return Ok(code);
+    }
+    use ferrite_transform::{JsCompiler, OxcCompiler, OxcOptions, TransformRequest};
+    let compiler = OxcCompiler::new(OxcOptions::default());
+    let id = filename.to_string_lossy().into_owned();
+    let mut request = TransformRequest::new(id, code, ModuleType::Ts);
+    request.typescript_only_remove_type_imports = true;
+    Ok(compiler.transform(request)?.code)
+}
+
+fn count_identifier_occurrences(source: &str, name: &str) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while let Some(relative) = source[index..].find(name) {
+        let at = index + relative;
+        let before = source[..at].chars().next_back();
+        let after = source[at + name.len()..].chars().next();
+        let boundary_before = before.is_none_or(|char| {
+            !(char.is_alphanumeric() || char == '_' || char == '$' || char == '.')
+        });
+        let boundary_after =
+            after.is_none_or(|char| !(char.is_alphanumeric() || char == '_' || char == '$'));
+        if boundary_before && boundary_after {
+            count += 1;
+        }
+        index = at + name.len();
+    }
+    count
+}
+
+fn find_code_token(source: &str, token: &str) -> Vec<usize> {
+    let bytes = source.as_bytes();
+    let token = token.as_bytes();
+    let mut result = Vec::new();
+    let mut index = 0;
+    let mut quote = None;
+    while index + token.len() <= bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"' | b'`') {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            index += 2;
+            continue;
+        }
+        if bytes[index..].starts_with(token) {
+            result.push(index);
+            index += token.len();
+        } else {
+            index += 1;
+        }
+    }
+    result
+}
+
+struct ClientCodegen<'a> {
+    state_vars: &'a BTreeSet<String>,
+    scope_hash: &'a str,
+    selectors: &'a [String],
+    source: &'a str,
+    counter: usize,
+    operations: String,
+}
+
+impl<'a> ClientCodegen<'a> {
+    fn new(
+        state_vars: &'a BTreeSet<String>,
+        scope_hash: &'a str,
+        selectors: &'a [String],
+        source: &'a str,
+    ) -> Self {
+        Self {
+            state_vars,
+            scope_hash,
+            selectors,
+            source,
+            counter: 0,
+            operations: String::new(),
+        }
+    }
+    fn var(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("{prefix}_{}", self.counter)
+    }
+    fn compile_fragment(
+        &mut self,
+        fragment: &Fragment,
+        parent: &str,
+        root: bool,
+    ) -> std::result::Result<String, String> {
+        let nodes = significant_nodes(fragment);
+        let mut html = String::new();
+        for (index, node) in nodes.iter().enumerate() {
+            match node {
+                Node::Text(text) => html.push_str(&text.raw),
+                Node::Comment(comment) => {
+                    html.push_str("<!--");
+                    html.push_str(&comment.data);
+                    html.push_str("-->");
+                }
+                Node::ExpressionTag(_) => {
+                    return Err("bare root/expression text outside an element is not yet supported".into());
+                }
+                Node::RegularElement(element) => {
+                    html.push_str(&self.compile_element(element, parent, index, root)?);
+                }
+                _ => return Err(format!("Svelte template construct `{}` is not yet supported by the Rust-native compiler", node_name(node))),
+            }
+        }
+        Ok(html)
+    }
+    fn compile_element(
+        &mut self,
+        element: &RegularElement,
+        parent: &str,
+        index: usize,
+        parent_root: bool,
+    ) -> std::result::Result<String, String> {
+        let dynamic = element_needs_dynamic(element);
+        let variable = dynamic.then(|| {
+            let variable = self.var("el");
+            self.operations.push_str(&format!(
+                "\tvar {variable} = {};\n",
+                access(parent, index, parent_root)
+            ));
+            variable
+        });
+        let mut html = String::new();
+        html.push('<');
+        html.push_str(&element.name);
+        let mut class_value = None;
+        for attribute in element.attributes.iter() {
+            match attribute {
+                Attribute::Attribute(named) => {
+                    if named.name.starts_with("on") {
+                        continue;
+                    }
+                    match &named.value {
+                        AttributeValueKind::Boolean(true) => {
+                            html.push(' ');
+                            html.push_str(&named.name);
+                        }
+                        AttributeValueKind::Values(values) => {
+                            let mut value = String::new();
+                            for part in values.iter() {
+                                match part {
+                                    AttributeValue::Text(text) => value.push_str(&text.raw),
+                                    AttributeValue::ExpressionTag(_) => return Err("dynamic attributes are not yet supported".into()),
+                                }
+                            }
+                            if &*named.name == "class" {
+                                class_value = Some(value.clone());
+                            }
+                            html.push_str(&format!(" {}=\"{}\"", named.name, escape_attr(&value)));
+                        }
+                        AttributeValueKind::ExpressionTag(_) => return Err("dynamic attributes are not yet supported".into()),
+                        AttributeValueKind::Boolean(false) => {}
+                    }
+                }
+                Attribute::OnDirective(_) => {}
+                _ => return Err("spread, bind, class, style, transition, animation, action, and attachment directives are not yet supported".into()),
+            }
+        }
+        if element_matches_simple_selectors(element, self.selectors, class_value.as_deref()) {
+            if class_value.is_none() {
+                html.push_str(&format!(" class=\"{}\"", self.scope_hash));
+            } else {
+                // The class attribute was already emitted. This subset only supports
+                // one class attribute, so append by rewriting the emitted value.
+                let needle = format!(
+                    " class=\"{}\"",
+                    escape_attr(class_value.as_deref().unwrap())
+                );
+                let replacement = format!(
+                    " class=\"{} {}\"",
+                    escape_attr(class_value.as_deref().unwrap()),
+                    self.scope_hash
+                );
+                html = html.replacen(&needle, &replacement, 1);
+            }
+        }
+        html.push('>');
+        let children = significant_nodes(&element.fragment);
+        let text_container = children
+            .iter()
+            .all(|node| matches!(node, Node::Text(_) | Node::ExpressionTag(_)));
+        if text_container {
+            let has_expression = children
+                .iter()
+                .any(|node| matches!(node, Node::ExpressionTag(_)));
+            if has_expression {
+                html.push(' ');
+                let variable = variable.as_ref().ok_or_else(|| {
+                    "internal error: dynamic element missing variable".to_string()
+                })?;
+                let text_variable = self.var("text");
+                self.operations.push_str(&format!(
+                    "\tvar {text_variable} = $.child({variable});\n\t$.reset({variable});\n"
+                ));
+                let template = text_template(&children, self.state_vars, self.source, true)?;
+                self.operations.push_str(&format!(
+                    "\t$.template_effect(() => $.set_text({text_variable}, `{template}`));\n"
+                ));
+            } else {
+                for node in children {
+                    if let Node::Text(text) = node {
+                        html.push_str(&text.raw);
+                    }
+                }
+            }
+        } else {
+            if element_needs_dynamic_children(element) {
+                let significant = significant_nodes(&element.fragment);
+                let last_dynamic = significant.iter().rposition(|node| match node {
+                    Node::ExpressionTag(_) => true,
+                    Node::RegularElement(child) => element_needs_dynamic(child),
+                    _ => false,
+                });
+                if last_dynamic.is_some_and(|index| index + 1 < significant.len()) {
+                    return Err("dynamic content followed by trailing static siblings is not yet hydration-safe in the Rust-native compiler".into());
+                }
+            }
+            let parent_var = variable.clone().unwrap_or_else(|| parent.to_string());
+            let nested = self.compile_fragment(&element.fragment, &parent_var, false)?;
+            html.push_str(&nested);
+            if let Some(variable) = &variable {
+                if element_needs_dynamic_children(element) {
+                    self.operations
+                        .push_str(&format!("\t$.reset({variable});\n"));
+                }
+            }
+        }
+        if !is_void(&element.name) {
+            html.push_str("</");
+            html.push_str(&element.name);
+            html.push('>');
+        }
+        if let Some(variable) = &variable {
+            for attribute in element.attributes.iter() {
+                match attribute {
+                    Attribute::Attribute(named)
+                        if named.name.starts_with("on") && named.name.len() > 2 =>
+                    {
+                        if let AttributeValueKind::ExpressionTag(tag) = &named.value {
+                            let event = &named.name[2..];
+                            let expression = expression_source(self.source, &tag.expression);
+                            let rewritten = rewrite_state_expression(&expression, self.state_vars)?;
+                            self.operations.push_str(&format!(
+                                "\t{variable}.addEventListener({event:?}, {rewritten});\n"
+                            ));
+                        }
+                    }
+                    Attribute::OnDirective(directive) => {
+                        if !directive.modifiers.is_empty() {
+                            return Err("event modifiers are not yet supported".into());
+                        }
+                        let expression = expression_source(self.source, &directive.expression);
+                        if expression.is_empty() {
+                            return Err("shorthand event directives are not yet supported".into());
+                        }
+                        let rewritten = rewrite_state_expression(expression, self.state_vars)?;
+                        let event = &*directive.name;
+                        self.operations.push_str(&format!(
+                            "\t{variable}.addEventListener({event:?}, {rewritten});\n"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(html)
+    }
+}
+
+fn significant_nodes(fragment: &Fragment) -> Vec<&Node> {
+    fragment
+        .nodes
+        .iter()
+        .filter(|node| !matches!(node, Node::Text(text) if text.raw.trim().is_empty()))
+        .collect()
+}
+
+fn access(parent: &str, index: usize, root: bool) -> String {
+    let first = if root {
+        format!("$.first_child({parent})")
+    } else {
+        format!("$.child({parent})")
+    };
+    if index == 0 {
+        first
+    } else {
+        format!("$.sibling({first}, {index})")
+    }
+}
+
+fn element_needs_dynamic(element: &RegularElement) -> bool {
+    element.attributes.iter().any(|attribute| {
+        matches!(attribute, Attribute::Attribute(named) if named.name.starts_with("on"))
+            || matches!(attribute, Attribute::OnDirective(_))
+    }) || element_needs_dynamic_children(element)
+}
+
+fn element_needs_dynamic_children(element: &RegularElement) -> bool {
+    element.fragment.nodes.iter().any(|node| match node {
+        Node::ExpressionTag(_) => true,
+        Node::RegularElement(child) => element_needs_dynamic(child),
+        _ => false,
+    })
+}
+
+fn node_name(node: &Node) -> &'static str {
+    match node {
+        Node::IfBlock(_) => "if block",
+        Node::EachBlock(_) => "each block",
+        Node::KeyBlock(_) => "key block",
+        Node::AwaitBlock(_) => "await block",
+        Node::SnippetBlock(_) => "snippet block",
+        Node::RenderTag(_) => "render tag",
+        Node::HtmlTag(_) => "html tag",
+        Node::ConstTag(_) => "const tag",
+        Node::DebugTag(_) => "debug tag",
+        Node::Component(_) => "component",
+        Node::SlotElement(_) => "slot",
+        Node::SvelteHead(_) => "svelte:head",
+        Node::SvelteBoundary(_) => "svelte:boundary",
+        _ => "construct",
+    }
+}
+
+fn expression_source<'a>(
+    source: &'a str,
+    expression: &svelte_syntax::ast::modern::Expression,
+) -> &'a str {
+    source
+        .get(expression.start..expression.end)
+        .unwrap_or("")
+        .trim()
+}
+
+fn text_template(
+    nodes: &[&Node],
+    state_vars: &BTreeSet<String>,
+    source: &str,
+    client: bool,
+) -> std::result::Result<String, String> {
+    let mut output = String::new();
+    for node in nodes {
+        match node {
+            Node::Text(text) => output.push_str(&escape_template(&text.data)),
+            Node::ExpressionTag(tag) => {
+                let mut expression = expression_source(source, &tag.expression).to_string();
+                if client {
+                    expression = rewrite_state_expression(&expression, state_vars)?;
+                }
+                output.push_str(&format!("${{({expression}) ?? ''}}"));
+            }
+            _ => {
+                return Err(
+                    "nested elements mixed with interpolated text are not yet supported".into(),
+                )
+            }
+        }
+    }
+    Ok(output)
+}
+
+#[derive(Default)]
+struct ExpressionRewrite {
+    references: Vec<StateReference>,
+    assignments: Vec<AssignmentRewrite>,
+    unsupported_write: bool,
+}
+
+#[derive(Clone)]
+struct StateReference {
+    start: usize,
+    end: usize,
+    name: String,
+    write: bool,
+}
+
+#[derive(Clone)]
+struct AssignmentRewrite {
+    start: usize,
+    end: usize,
+    left_start: usize,
+    right_start: usize,
+    right_end: usize,
+    name: String,
+    operator: String,
+}
+
+struct ExpressionVisitor<'s, 'v> {
+    scoping: &'s oxc_semantic::Scoping,
+    state_vars: &'v BTreeSet<String>,
+    rewrite: ExpressionRewrite,
+}
+
+impl ExpressionVisitor<'_, '_> {
+    fn unresolved_state(&self, identifier: &oxc_ast::ast::IdentifierReference<'_>) -> bool {
+        if !self.state_vars.contains(identifier.name.as_str()) {
+            return false;
+        }
+        identifier
+            .reference_id
+            .get()
+            .is_some_and(|id| self.scoping.get_reference(id).symbol_id().is_none())
+    }
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for ExpressionVisitor<'_, '_> {
+    fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
+        if self.unresolved_state(identifier) {
+            let write = identifier
+                .reference_id
+                .get()
+                .is_some_and(|id| self.scoping.get_reference(id).is_write());
+            self.rewrite.references.push(StateReference {
+                start: identifier.span.start as usize,
+                end: identifier.span.end as usize,
+                name: identifier.name.to_string(),
+                write,
+            });
+        }
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
+        if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) =
+            &assignment.left
+        {
+            if self.unresolved_state(identifier) {
+                let operator = assignment.operator.as_str().to_string();
+                if matches!(
+                    operator.as_str(),
+                    "=" | "+="
+                        | "-="
+                        | "*="
+                        | "/="
+                        | "%="
+                        | "**="
+                        | "<<="
+                        | ">>="
+                        | ">>>="
+                        | "&="
+                        | "|="
+                        | "^="
+                ) {
+                    self.rewrite.assignments.push(AssignmentRewrite {
+                        start: assignment.span.start as usize,
+                        end: assignment.span.end as usize,
+                        left_start: identifier.span.start as usize,
+                        right_start: assignment.right.span().start as usize,
+                        right_end: assignment.right.span().end as usize,
+                        name: identifier.name.to_string(),
+                        operator,
+                    });
+                } else {
+                    self.rewrite.unsupported_write = true;
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_update_expression(&mut self, update: &oxc_ast::ast::UpdateExpression<'a>) {
+        if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) =
+            &update.argument
+        {
+            if self.unresolved_state(identifier) {
+                self.rewrite.unsupported_write = true;
+            }
+        }
+        oxc_ast_visit::walk::walk_update_expression(self, update);
+    }
+}
+
+fn analyze_state_expression(
+    expression: &str,
+    state_vars: &BTreeSet<String>,
+) -> std::result::Result<ExpressionRewrite, String> {
+    if state_vars.is_empty()
+        || !state_vars
+            .iter()
+            .any(|variable| expression.contains(variable))
+    {
+        return Ok(ExpressionRewrite::default());
+    }
+    let allocator = oxc_allocator::Allocator::default();
+    let wrapped = format!("({expression});");
+    let parsed = oxc_parser::Parser::new(&allocator, &wrapped, oxc_span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err("reactive expression is not valid JavaScript".into());
+    }
+    let scoping = oxc_semantic::SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic
+        .into_scoping();
+    let mut visitor = ExpressionVisitor {
+        scoping: &scoping,
+        state_vars,
+        rewrite: ExpressionRewrite::default(),
+    };
+    visitor.visit_program(&parsed.program);
+    Ok(visitor.rewrite)
+}
+
+fn rewrite_state_expression(
+    expression: &str,
+    state_vars: &BTreeSet<String>,
+) -> std::result::Result<String, String> {
+    let analysis = analyze_state_expression(expression, state_vars)?;
+    if analysis.unsupported_write {
+        return Err("reactive assignments currently support simple identifier assignment operators; update expressions, destructuring, logical assignment, and member writes are not yet supported".into());
+    }
+    if analysis.references.is_empty() && analysis.assignments.is_empty() {
+        return Ok(expression.to_string());
+    }
+    // The wrapper adds one byte before the user expression. Validate and normalize spans.
+    let at = |span: usize| -> std::result::Result<usize, String> {
+        span.checked_sub(1)
+            .filter(|index| *index <= expression.len())
+            .ok_or_else(|| "internal reactive expression span mismatch".to_string())
+    };
+    let mut assignments = Vec::new();
+    for assignment in &analysis.assignments {
+        assignments.push(AssignmentRewrite {
+            start: at(assignment.start)?,
+            end: at(assignment.end)?,
+            left_start: at(assignment.left_start)?,
+            right_start: at(assignment.right_start)?,
+            right_end: at(assignment.right_end)?,
+            name: assignment.name.clone(),
+            operator: assignment.operator.clone(),
+        });
+    }
+    let mut reads = Vec::new();
+    for reference in &analysis.references {
+        reads.push(StateReference {
+            start: at(reference.start)?,
+            end: at(reference.end)?,
+            name: reference.name.clone(),
+            write: reference.write,
+        });
+    }
+    // Any write reference that is not the simple left-hand side of a supported
+    // assignment is outside this subset.
+    for reference in reads.iter().filter(|reference| reference.write) {
+        if !assignments
+            .iter()
+            .any(|assignment| assignment.left_start == reference.start)
+        {
+            return Err(
+                "reactive writes are currently limited to simple identifier assignments".into(),
+            );
+        }
+    }
+    let rewrite_reads_in = |text: &str, base: usize| -> String {
+        let mut relevant = reads
+            .iter()
+            .filter(|reference| {
+                !reference.write && reference.start >= base && reference.end <= base + text.len()
+            })
+            .collect::<Vec<_>>();
+        relevant.sort_by_key(|reference| reference.start);
+        let mut output = String::new();
+        let mut cursor = 0;
+        for reference in relevant {
+            let start = reference.start - base;
+            let end = reference.end - base;
+            output.push_str(&text[cursor..start]);
+            output.push_str(&format!("$.get({})", reference.name));
+            cursor = end;
+        }
+        output.push_str(&text[cursor..]);
+        output
+    };
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for assignment in &assignments {
+        let right = expression
+            .get(assignment.right_start..assignment.right_end)
+            .ok_or_else(|| "internal reactive assignment span mismatch".to_string())?;
+        let right = rewrite_reads_in(right, assignment.right_start);
+        let value = if assignment.operator == "=" {
+            right
+        } else {
+            let operator = assignment.operator.trim_end_matches('=');
+            format!("$.get({}) {operator} ({right})", assignment.name)
+        };
+        edits.push((
+            assignment.start,
+            assignment.end,
+            format!("$.set({}, {value})", assignment.name),
+        ));
+    }
+    for reference in reads.iter().filter(|reference| !reference.write) {
+        if assignments.iter().any(|assignment| {
+            reference.start >= assignment.start && reference.end <= assignment.end
+        }) {
+            continue;
+        }
+        edits.push((
+            reference.start,
+            reference.end,
+            format!("$.get({})", reference.name),
+        ));
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+    for pair in edits.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("overlapping reactive expressions are not yet supported".into());
+        }
+    }
+    let mut output = expression.to_string();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        output.replace_range(start..end, &replacement);
+    }
+    Ok(output)
+}
+
+fn render_ssr_fragment(
+    fragment: &Fragment,
+    state_vars: &BTreeSet<String>,
+    scope_hash: &str,
+    selectors: &[String],
+    source: &str,
+) -> std::result::Result<String, String> {
+    let nodes = significant_nodes(fragment);
+    let mut output = String::new();
+    for node in nodes {
+        match node {
+            Node::Text(text) => output.push_str(&escape_template(&text.raw)),
+            Node::Comment(comment) => {
+                output.push_str(&format!("<!--{}-->", escape_template(&comment.data)))
+            }
+            Node::ExpressionTag(tag) => output.push_str(&format!(
+                "${{$.escape({})}}",
+                expression_source(source, &tag.expression)
+            )),
+            Node::RegularElement(element) => output.push_str(&render_ssr_element(
+                element, state_vars, scope_hash, selectors, source,
+            )?),
+            _ => {
+                return Err(format!(
+                    "Svelte template construct `{}` is not yet supported",
+                    node_name(node)
+                ))
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn render_ssr_element(
+    element: &RegularElement,
+    _state_vars: &BTreeSet<String>,
+    scope_hash: &str,
+    selectors: &[String],
+    source: &str,
+) -> std::result::Result<String, String> {
+    let mut output = String::new();
+    output.push('<');
+    output.push_str(&element.name);
+    let mut class_value = None;
+    for attribute in element.attributes.iter() {
+        if let Attribute::Attribute(named) = attribute {
+            if named.name.starts_with("on") {
+                continue;
+            }
+            match &named.value {
+                AttributeValueKind::Boolean(true) => {
+                    output.push(' ');
+                    output.push_str(&named.name);
+                }
+                AttributeValueKind::Values(values) => {
+                    let mut value = String::new();
+                    for part in values.iter() {
+                        match part {
+                            AttributeValue::Text(text) => value.push_str(&text.raw),
+                            AttributeValue::ExpressionTag(_) => {
+                                return Err("dynamic attributes are not yet supported".into())
+                            }
+                        }
+                    }
+                    if &*named.name == "class" {
+                        class_value = Some(value.clone());
+                    }
+                    output.push_str(&format!(
+                        " {}=\"{}\"",
+                        named.name,
+                        escape_template(&escape_attr(&value))
+                    ));
+                }
+                AttributeValueKind::ExpressionTag(_) => {
+                    return Err("dynamic attributes are not yet supported".into())
+                }
+                AttributeValueKind::Boolean(false) => {}
+            }
+        } else if !matches!(attribute, Attribute::OnDirective(_)) {
+            return Err("advanced attributes are not yet supported".into());
+        }
+    }
+    if element_matches_simple_selectors(element, selectors, class_value.as_deref()) {
+        if let Some(class_value) = class_value {
+            let needle = format!(" class=\"{}\"", escape_template(&escape_attr(&class_value)));
+            let replacement = format!(
+                " class=\"{} {}\"",
+                escape_template(&escape_attr(&class_value)),
+                scope_hash
+            );
+            output = output.replacen(&needle, &replacement, 1);
+        } else {
+            output.push_str(&format!(" class=\"{scope_hash}\""));
+        }
+    }
+    output.push('>');
+    if !is_void(&element.name) {
+        output.push_str(&render_ssr_fragment(
+            &element.fragment,
+            _state_vars,
+            scope_hash,
+            selectors,
+            source,
+        )?);
+        output.push_str("</");
+        output.push_str(&element.name);
+        output.push('>');
+    }
+    Ok(output)
+}
+
+fn parse_simple_css_rules(css: &str) -> std::result::Result<Vec<(String, String)>, String> {
+    let mut rules = Vec::new();
+    let mut rest = css.trim();
+    while !rest.is_empty() {
+        let Some(open) = rest.find('{') else {
+            if rest.trim().is_empty() {
+                break;
+            }
+            return Err("malformed CSS: missing rule block".into());
+        };
+        let selector = rest[..open].trim().trim_start_matches('}').trim();
+        if selector.is_empty() {
+            return Err("empty CSS selector".into());
+        }
+        if selector.starts_with('@') {
+            return Err("CSS at-rules are not yet supported".into());
+        }
+        for part in selector.split(',') {
+            let part = part.trim();
+            if part.is_empty()
+                || part.contains(' ')
+                || part.contains('>')
+                || part.contains('+')
+                || part.contains('~')
+                || part.contains('[')
+                || part.contains(':')
+                || part.contains('&')
+            {
+                return Err(format!(
+                    "complex CSS selector `{part}` is not yet supported"
+                ));
+            }
+        }
+        let Some(close) = rest[open..].find('}') else {
+            return Err("malformed CSS: unclosed rule block".into());
+        };
+        let close = open + close;
+        rules.push((
+            selector.to_string(),
+            rest[open + 1..close].trim().to_string(),
+        ));
+        rest = rest[close + 1..].trim();
+    }
+    Ok(rules)
+}
+
+fn scope_css_rules(rules: &[(String, String)], hash: &str) -> String {
+    rules
+        .iter()
+        .map(|(selector, body)| {
+            let scoped = selector
+                .split(',')
+                .map(|part| format!("{}.{hash}", part.trim()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{scoped} {{ {body} }}\n")
+        })
+        .collect()
+}
+
+fn element_matches_simple_selectors(
+    element: &RegularElement,
+    selectors: &[String],
+    class_value: Option<&str>,
+) -> bool {
+    let id_value = element.attributes.iter().find_map(|attribute| {
+        if let Attribute::Attribute(named) = attribute {
+            if &*named.name == "id" {
+                return attribute_text(&named.value);
+            }
+        }
+        None
+    });
+    selectors.iter().any(|selector| {
+        simple_selector_matches(element, selector, class_value, id_value.as_deref())
+    })
+}
+
+fn simple_selector_matches(
+    element: &RegularElement,
+    selector: &str,
+    class_value: Option<&str>,
+    id_value: Option<&str>,
+) -> bool {
+    let mut rest = selector.trim();
+    let type_end = rest
+        .find(|char| char == '.' || char == '#')
+        .unwrap_or(rest.len());
+    let tag = &rest[..type_end];
+    if !tag.is_empty() && tag != "*" && tag != &*element.name {
+        return false;
+    }
+    rest = &rest[type_end..];
+    while !rest.is_empty() {
+        let class = rest.starts_with('.');
+        let id = rest.starts_with('#');
+        if !class && !id {
+            return false;
+        }
+        rest = &rest[1..];
+        let end = rest
+            .find(|char| char == '.' || char == '#')
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() {
+            return false;
+        }
+        if class {
+            let classes = class_value
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            if !classes.contains(&name) {
+                return false;
+            }
+        } else if id_value != Some(name) {
+            return false;
+        }
+        rest = &rest[end..];
+    }
+    true
+}
+
+fn attribute_text(value: &AttributeValueKind) -> Option<String> {
+    match value {
+        AttributeValueKind::Values(values) => values
+            .iter()
+            .map(|value| match value {
+                AttributeValue::Text(text) => text.raw.to_string(),
+                AttributeValue::ExpressionTag(_) => String::new(),
+            })
+            .reduce(|a, b| a + &b),
+        _ => None,
+    }
+}
+
+fn is_void(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn component_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("Component");
+    let mut output = String::new();
+    for part in stem.split(|char: char| !char.is_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            output.extend(first.to_uppercase());
+            output.push_str(chars.as_str());
+        }
+    }
+    if output.is_empty()
+        || output
+            .chars()
+            .next()
+            .is_some_and(|char| char.is_ascii_digit())
+    {
+        output.insert(0, 'C');
+    }
+    output
+}
+
+fn escape_template(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('`', "\\`")
+        .replace("${", "\\${")
+}
+
+fn escape_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn indent(code: &str) -> String {
+    code.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| format!("\t{line}\n"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler_host::CompileTarget;
+
+    const APP: &str = r#"<script lang="ts">
+let count: number = $state(0);
+</script>
+<h1>Hello Ferrite + Svelte</h1><button id="counter" onclick={() => count += 1}>count: {count}</button>
+<style>button { padding: .5rem 1rem; color: rgb(128, 0, 0); }</style>
+"#;
+
+    fn request(target: CompileTarget, source: &str) -> CompileRequest {
+        CompileRequest {
+            framework: Framework::Svelte,
+            filename: Path::new("/project/src/App.svelte").to_path_buf(),
+            source: source.into(),
+            target,
+            development: false,
+            module: false,
+        }
+    }
+
+    #[test]
+    fn compiles_scaffold_client_without_javascript_runtime() {
+        let result =
+            compile_svelte_core(Path::new("/project"), request(CompileTarget::Client, APP))
+                .unwrap();
+        assert!(result.code.contains("$.state(0)"), "{}", result.code);
+        assert!(
+            result.code.contains("$.template_effect(() => $.set_text"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.code.contains("`count: ${($.get(count)) ?? ''}`"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result
+                .code
+                .contains("addEventListener(\"click\", () => $.set(count, $.get(count) + (1)))"),
+            "{}",
+            result.code
+        );
+        assert!(result.code.contains("class=\"svelte-"), "{}", result.code);
+        assert_eq!(result.css.len(), 1);
+        assert!(
+            result.css[0].code.starts_with("button.svelte-"),
+            "{}",
+            result.css[0].code
+        );
+        assert!(
+            !result.code.contains("import.meta.hot.accept"),
+            "{}",
+            result.code
+        );
+    }
+
+    #[test]
+    fn compiles_scaffold_server_without_javascript_runtime() {
+        let result =
+            compile_svelte_core(Path::new("/project"), request(CompileTarget::Server, APP))
+                .unwrap();
+        assert!(
+            result.code.contains("let count = (0);") || result.code.contains("let count = 0;"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.code.contains("count: ${$.escape(count)}"),
+            "{}",
+            result.code
+        );
+        assert!(!result.code.contains("addEventListener"), "{}", result.code);
+    }
+
+    #[test]
+    fn unsupported_constructs_fail_loudly() {
+        for source in [
+            "<script>import x from './x';</script><p>{x}</p>",
+            "{#each items as item}<p>{item}</p>{/each}",
+            "<script>let count = $derived(1);</script><p>{count}</p>",
+        ] {
+            let error = compile_svelte_core(
+                Path::new("/project"),
+                request(CompileTarget::Client, source),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("not yet supported"), "{error}");
+        }
+    }
+
+    #[test]
+    fn complex_scoped_css_fails_loudly() {
+        let source = "<button>x</button><style>div button { color: red; }</style>";
+        let error = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("complex CSS selector"), "{error}");
+    }
+
+    #[test]
+    fn reactive_rewrite_uses_javascript_semantics() {
+        let states = BTreeSet::from(["count".to_string()]);
+        assert_eq!(
+            rewrite_state_expression("count + 1", &states).unwrap(),
+            "$.get(count) + 1"
+        );
+        assert_eq!(
+            rewrite_state_expression("obj.count + 'count'", &states).unwrap(),
+            "obj.count + 'count'"
+        );
+        assert_eq!(
+            rewrite_state_expression("({ count: count })", &states).unwrap(),
+            "({ count: $.get(count) })"
+        );
+        assert_eq!(
+            rewrite_state_expression("(count) => count + 1", &states).unwrap(),
+            "(count) => count + 1"
+        );
+        assert_eq!(
+            rewrite_state_expression("`count: ${count}`", &states).unwrap(),
+            "`count: ${$.get(count)}`"
+        );
+        assert_eq!(
+            rewrite_state_expression("() => count += 1", &states).unwrap(),
+            "() => $.set(count, $.get(count) + (1))"
+        );
+        assert!(rewrite_state_expression("() => count++", &states).is_err());
+        assert_eq!(
+            rewrite_state_expression("() => count.value = 1", &states).unwrap(),
+            "() => $.get(count).value = 1"
+        );
+    }
+
+    #[test]
+    fn legacy_event_directive_compiles() {
+        let source = "<script>let count = $state(0);</script><button on:click={() => count += 1}>{count}</button>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result
+                .code
+                .contains("addEventListener(\"click\", () => $.set(count"),
+            "{}",
+            result.code
+        );
+    }
+
+    #[test]
+    fn script_state_mutation_fails_loudly_until_rewritten() {
+        let source = "<script>let count = $state(0); function inc() { count += 1 }</script><button onclick={inc}>{count}</button>";
+        let error = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("state variable `count`"), "{error}");
+    }
+
+    #[test]
+    fn trailing_static_sibling_after_dynamic_child_fails_loudly() {
+        let source = "<script>let count = $state(0);</script><div><button>{count}</button><span>static</span></div>";
+        let error = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("trailing static siblings"), "{error}");
+    }
+
+    #[test]
+    fn simple_compound_selector_matches_correct_element() {
+        let source = "<main><button id=\"counter\" class=\"primary\">x</button></main><style>button.primary { color: red; } h1 { color: blue; } * { box-sizing: border-box; }</style>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("class=\"primary svelte-"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.code.contains("<main class=\"svelte-"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.css[0].code.contains("button.primary.svelte-"),
+            "{}",
+            result.css[0].code
+        );
+        assert!(
+            result.css[0].code.contains("h1.svelte-"),
+            "{}",
+            result.css[0].code
+        );
+    }
+}

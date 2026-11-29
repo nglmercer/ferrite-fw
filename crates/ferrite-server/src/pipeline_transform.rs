@@ -203,6 +203,7 @@ impl DevServer {
                     jsx_import_source: self.inner.config.react.import_source.clone(),
                     jsx_factory: self.inner.config.react.factory.clone(),
                     jsx_fragment: self.inner.config.react.fragment.clone(),
+                    typescript_only_remove_type_imports: false,
                     development: !self.inner.config.is_production,
                 })?;
                 let parsed = self.inner.compiler.parse(ferrite_transform::ParseRequest {

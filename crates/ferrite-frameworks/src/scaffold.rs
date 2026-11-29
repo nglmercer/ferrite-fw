@@ -177,12 +177,12 @@ pub fn files(profile: &TemplateProfile, name: &str) -> Result<BTreeMap<String, S
     let transitional_node = matches!(profile.framework, "vue" | "svelte")
         && profile.compiler_host == "node"
         && canonical.compiler_host == "embedded";
-    let experimental_rust_vue = profile.framework == "vue"
+    let experimental_rust_host = matches!(profile.framework, "vue" | "svelte")
         && profile.compiler_host == "rust"
         && canonical.compiler_host == "embedded";
     let host_allowed = profile.compiler_host == canonical.compiler_host
         || transitional_node
-        || experimental_rust_vue;
+        || experimental_rust_host;
     let equivalent_except_host = profile.framework == canonical.framework
         && profile.language == canonical.language
         && profile.rendering == canonical.rendering
@@ -447,14 +447,14 @@ pub fn svelte_ssr_files(
     compiler_host: &str,
     ssr_runtime: &str,
 ) -> Result<BTreeMap<String, String>> {
-    if !matches!(compiler_host, "embedded" | "node") || ssr_runtime != "rquickjs" {
-        return Err(FerriteError::Config("experimental Svelte SSR generation requires embedded compilation or transitional explicit Node compiler host, plus separate rquickjs SSR runtime; other combinations are unavailable".into()));
+    if !matches!(compiler_host, "embedded" | "node" | "rust") || ssr_runtime != "rquickjs" {
+        return Err(FerriteError::Config("experimental Svelte SSR generation requires embedded, Rust-native, or transitional explicit Node compilation, plus separate rquickjs SSR runtime; other combinations are unavailable".into()));
     }
     let mut profile = select("svelte", language, "client")?.clone();
-    profile.compiler_host = if compiler_host == "node" {
-        "node"
-    } else {
-        "embedded"
+    profile.compiler_host = match compiler_host {
+        "node" => "node",
+        "rust" => "rust",
+        _ => "embedded",
     };
     let mut generated = files(&profile, name)?;
     let main = generated.get_mut(&format!("src/main.{language}")).unwrap();

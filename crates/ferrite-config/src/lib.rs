@@ -122,11 +122,6 @@ impl FrameworkConfig {
                 return Err(FerriteError::Config("React requires framework.compiler_host = \"native\"; mixed native/Node framework profiles are unavailable in one framework configuration; SSR runtime is separate".into()));
             }
         } else if !self.enabled.is_empty() {
-            if self.compiler_host.as_deref() == Some("rust")
-                && self.enabled.iter().any(|framework| framework == "svelte")
-            {
-                return Err(FerriteError::Config("Rust-native compilation currently supports Vue only; Svelte requires framework.compiler_host = \"embedded\" or \"node\"".into()));
-            }
             match self.compiler_host.as_deref() {
                 Some("node") => {}
                 Some("embedded") => {}
