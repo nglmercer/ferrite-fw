@@ -26,20 +26,111 @@ impl InstallPlatform {
             }
             .into(),
             libc: if cfg!(target_os = "linux") {
-                Some(
-                    if cfg!(target_env = "musl") {
-                        "musl"
-                    } else {
-                        "glibc"
-                    }
-                    .into(),
-                )
+                Some(host_linux_libc().into())
             } else {
                 None
             },
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+fn host_linux_libc() -> &'static str {
+    for executable in ["/bin/sh", "/usr/bin/env", "/bin/bash"] {
+        if let Ok(bytes) = std::fs::read(executable) {
+            if let Some(libc) = elf_interpreter(&bytes).and_then(libc_from_interpreter) {
+                return libc;
+            }
+        }
+    }
+    if cfg!(target_env = "musl") {
+        "musl"
+    } else {
+        "glibc"
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn libc_from_interpreter(interpreter: &str) -> Option<&'static str> {
+    if interpreter.contains("ld-musl") {
+        Some("musl")
+    } else if interpreter.contains("ld-linux") {
+        Some("glibc")
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn elf_interpreter(bytes: &[u8]) -> Option<&str> {
+    if bytes.len() < 20 || &bytes[..4] != b"\x7fELF" {
+        return None;
+    }
+    let little = match bytes[5] {
+        1 => true,
+        2 => false,
+        _ => return None,
+    };
+    let u16_at = |offset: usize| -> Option<u16> {
+        let raw = bytes.get(offset..offset + 2)?;
+        Some(if little {
+            u16::from_le_bytes([raw[0], raw[1]])
+        } else {
+            u16::from_be_bytes([raw[0], raw[1]])
+        })
+    };
+    let u32_at = |offset: usize| -> Option<u32> {
+        let raw = bytes.get(offset..offset + 4)?;
+        Some(if little {
+            u32::from_le_bytes(raw.try_into().ok()?)
+        } else {
+            u32::from_be_bytes(raw.try_into().ok()?)
+        })
+    };
+    let u64_at = |offset: usize| -> Option<u64> {
+        let raw = bytes.get(offset..offset + 8)?;
+        Some(if little {
+            u64::from_le_bytes(raw.try_into().ok()?)
+        } else {
+            u64::from_be_bytes(raw.try_into().ok()?)
+        })
+    };
+    let (phoff, phentsize, phnum, wide) = match bytes[4] {
+        1 => (
+            usize::try_from(u32_at(28)?).ok()?,
+            u16_at(42)? as usize,
+            u16_at(44)? as usize,
+            false,
+        ),
+        2 => (
+            usize::try_from(u64_at(32)?).ok()?,
+            u16_at(54)? as usize,
+            u16_at(56)? as usize,
+            true,
+        ),
+        _ => return None,
+    };
+    for index in 0..phnum {
+        let at = phoff.checked_add(index.checked_mul(phentsize)?)?;
+        if u32_at(at)? != 3 {
+            continue;
+        }
+        let (offset, filesz) = if wide {
+            (
+                usize::try_from(u64_at(at + 8)?).ok()?,
+                usize::try_from(u64_at(at + 32)?).ok()?,
+            )
+        } else {
+            (u32_at(at + 4)? as usize, u32_at(at + 16)? as usize)
+        };
+        let end = offset.checked_add(filesz)?.min(bytes.len());
+        let raw = bytes.get(offset..end)?;
+        let nul = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+        return std::str::from_utf8(&raw[..nul]).ok();
+    }
+    None
+}
+
 /// Reachable compatible packages and filtered concrete importer/package edges.
 #[derive(Debug, Default)]
 pub struct ActiveGraph {
@@ -168,5 +259,39 @@ mod tests {
         assert!(matches(&list(&["!darwin"]), Some("linux")));
         assert!(!matches(&list(&["linux", "!linux"]), Some("linux")));
         assert!(matches(&list(&["!any"]), Some("linux")));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn elf64_with_interpreter(interpreter: &str) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 160];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[64..68].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[72..80].copy_from_slice(&128_u64.to_le_bytes());
+        bytes[96..104].copy_from_slice(&(interpreter.len() as u64 + 1).to_le_bytes());
+        bytes[128..128 + interpreter.len()].copy_from_slice(interpreter.as_bytes());
+        bytes
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_libc_comes_from_system_executable_interpreter() {
+        let glibc = elf64_with_interpreter("/lib64/ld-linux-x86-64.so.2");
+        assert_eq!(elf_interpreter(&glibc), Some("/lib64/ld-linux-x86-64.so.2"));
+        assert_eq!(
+            elf_interpreter(&glibc).and_then(libc_from_interpreter),
+            Some("glibc")
+        );
+        let musl = elf64_with_interpreter("/lib/ld-musl-x86_64.so.1");
+        assert_eq!(
+            elf_interpreter(&musl).and_then(libc_from_interpreter),
+            Some("musl")
+        );
+        let system = std::fs::read("/bin/sh").unwrap();
+        assert!(elf_interpreter(&system).is_some());
     }
 }
