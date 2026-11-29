@@ -452,9 +452,9 @@ fn strip_default_export(code: &mut String, filename: &Path) -> Result<()> {
     if code[end..].starts_with(';') {
         end += 1;
     }
-    if code[end..].starts_with("\n") {
-        end += 1;
-    }
+    // Keep the following newline in place: the compiler's script source map was
+    // generated before this synthetic export is removed, so deleting the line
+    // would shift normal-script entries onto the wrong line.
     code.replace_range(index..end, "");
     Ok(())
 }
@@ -607,10 +607,10 @@ mod tests {
     }
 
     #[test]
-    fn strips_default_export_without_discarding_following_script_exports() {
+    fn strips_default_export_preserving_following_exports_and_lines() {
         let mut code =
             "const __sfc__ = {};\nexport default __sfc__;\nexport const answer = 42;\n".into();
         strip_default_export(&mut code, Path::new("App.vue")).unwrap();
-        assert_eq!(code, "const __sfc__ = {};\nexport const answer = 42;\n");
+        assert_eq!(code, "const __sfc__ = {};\n\nexport const answer = 42;\n");
     }
 }
