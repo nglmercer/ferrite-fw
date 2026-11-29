@@ -138,6 +138,85 @@ pub fn collect_assets(out_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     Ok(files)
 }
 
+fn embedded_binary_name() -> String {
+    format!("{APP_NAME}{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn standalone_runtime_template() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("FERRITE_STANDALONE_TEMPLATE") {
+        return Ok(PathBuf::from(path));
+    }
+    let current = std::env::current_exe().map_err(|error| {
+        FerriteError::Build(format!(
+            "cannot locate the current Ferrite executable for standalone packaging: {error}"
+        ))
+    })?;
+    Ok(current)
+}
+
+fn standalone_binary_dir(out_dir: &Path) -> PathBuf {
+    let output_name = out_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("dist");
+    out_dir
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(format!("{output_name}-standalone"))
+}
+
+fn prepare_standalone_binary_dir(out_dir: &Path) -> Result<PathBuf> {
+    let dir = standalone_binary_dir(out_dir);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(FerriteError::Build(format!(
+            "standalone binary directory must not be a symlink: {}",
+            dir.display()
+        )));
+    }
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn embedded_binary_path(out_dir: &Path) -> PathBuf {
+    standalone_binary_dir(out_dir).join(embedded_binary_name())
+}
+
+fn write_embedded_binary(
+    out_dir: &Path,
+    base: &str,
+    ssr: Option<crate::standalone_payload::EmbeddedSsr>,
+) -> Result<(PathBuf, usize, u64)> {
+    let assets = collect_assets(out_dir)?;
+    let mut embedded_assets = BTreeMap::new();
+    let mut bytes = 0_u64;
+    for (web, path) in assets {
+        let data = std::fs::read(&path).map_err(|error| {
+            FerriteError::Build(format!(
+                "cannot read standalone asset {}: {error}",
+                path.display()
+            ))
+        })?;
+        bytes += data.len() as u64;
+        embedded_assets.insert(web, data);
+    }
+    if let Some(ssr) = &ssr {
+        bytes += ssr.artifact.len() as u64;
+    }
+    let files = embedded_assets.len() + usize::from(ssr.is_some());
+    prepare_standalone_binary_dir(out_dir)?;
+    let destination = embedded_binary_path(out_dir);
+    crate::standalone_payload::write_executable_payload(
+        &standalone_runtime_template()?,
+        &destination,
+        &crate::standalone_payload::EmbeddedPayload {
+            assets: embedded_assets,
+            ssr,
+            base: base.to_string(),
+        },
+    )?;
+    Ok((destination, files, bytes))
+}
+
 /// Gzip `bytes` (deterministic: mtime 0).
 fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -399,9 +478,34 @@ fn cargo_build(dir: &Path, target: &str, cargo: Option<&Path>) -> Result<PathBuf
     Ok(binary)
 }
 
+fn normalize_standalone_base(base: &str) -> Result<String> {
+    if base.is_empty() || matches!(base, "." | "./") {
+        return Ok("/".into());
+    }
+    if !base.starts_with('/')
+        || base.contains(['?', '#'])
+        || base.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err(FerriteError::Build(
+            "standalone base must be an absolute URL path without traversal/query/fragment".into(),
+        ));
+    }
+    Ok(base.to_string())
+}
+
 /// Write the standalone scaffold into `out_dir`, embedding output files and
 /// optionally cross-compiling for `opts.target` (§51–§54).
 pub fn write_standalone(out_dir: &Path, opts: &StandaloneOptions) -> Result<StandaloneReport> {
+    write_standalone_with_base(out_dir, opts, "/")
+}
+
+/// Write static standalone output serving the configured URL base.
+pub fn write_standalone_with_base(
+    out_dir: &Path,
+    opts: &StandaloneOptions,
+    base: &str,
+) -> Result<StandaloneReport> {
+    let base = normalize_standalone_base(base)?;
     if out_dir.join("server/manifest.json").is_file()
         || out_dir
             .join("server")
@@ -410,7 +514,88 @@ pub fn write_standalone(out_dir: &Path, opts: &StandaloneOptions) -> Result<Stan
     {
         return Err(unsupported_ssr_standalone());
     }
-    write_standalone_scaffold(out_dir, opts, None)
+    let mut report = write_standalone_scaffold(out_dir, opts, None)?;
+    if opts.embed_assets {
+        let (binary, _, _) = write_embedded_binary(out_dir, &base, None)?;
+        if report.binary.is_none() {
+            report.binary = Some(binary);
+        }
+    }
+    Ok(report)
+}
+
+fn read_validated_ssr_artifact(out_dir: &Path) -> Result<crate::SsrRendererArtifact> {
+    let artifact = crate::SsrRendererArtifact::read(&out_dir.join("server"))?;
+    artifact.validate_published_styles(&out_dir.join("server"))?;
+    if artifact.requires_default_shell() {
+        let _ = std::fs::read_to_string(out_dir.join("index.html"))?;
+    }
+    for style in &artifact.stylesheets {
+        if !out_dir.join("ssr-assets").join(style).is_file() {
+            return Err(FerriteError::Build(format!(
+                "missing published SSR style `{style}`; rebuild SSR output"
+            )));
+        }
+    }
+    Ok(artifact)
+}
+
+pub(crate) fn validate_embedded_ssr_standalone_inputs(
+    opts: &StandaloneOptions,
+    runtime: &ferrite_config::RuntimeConfig,
+    base: &str,
+) -> Result<()> {
+    if !opts.embed_assets {
+        return Err(FerriteError::Build(
+            "SSR standalone requires embed_assets = true".into(),
+        ));
+    }
+    if runtime.backend != "rquickjs" || !runtime.native_allow.is_empty() {
+        return Err(FerriteError::Build(
+            "SSR standalone requires the explicit rquickjs runtime without native addons".into(),
+        ));
+    }
+    normalize_standalone_base(base)?;
+    if opts.target.is_some() && std::env::var_os("FERRITE_STANDALONE_TEMPLATE").is_none() {
+        return Err(FerriteError::Build(
+            "cross-target SSR standalone requires FERRITE_STANDALONE_TEMPLATE pointing to a Ferrite executable built for that target; host packaging does not use --target".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Generate a compiler-free SSR standalone executable using the current
+/// Ferrite binary as the runtime template.
+pub fn write_ssr_standalone_embedded_with_routes(
+    out_dir: &Path,
+    opts: &StandaloneOptions,
+    runtime: &ferrite_config::RuntimeConfig,
+    base: &str,
+    routes: &ferrite_config::SsrConfig,
+) -> Result<StandaloneReport> {
+    routes.validate_routes()?;
+    validate_embedded_ssr_standalone_inputs(opts, runtime, base)?;
+    let base = normalize_standalone_base(base)?;
+    let artifact = read_validated_ssr_artifact(out_dir)?;
+    let artifact_bytes = serde_json::to_vec(&artifact).map_err(FerriteError::Json)?;
+    let mut embedded_runtime = runtime.clone();
+    embedded_runtime.backend = "rquickjs".into();
+    let (binary, files, bytes) = write_embedded_binary(
+        out_dir,
+        &base,
+        Some(crate::standalone_payload::EmbeddedSsr {
+            artifact: artifact_bytes,
+            runtime: embedded_runtime,
+            routes: routes.clone(),
+        }),
+    )?;
+    Ok(StandaloneReport {
+        dir: out_dir.to_path_buf(),
+        files,
+        bytes,
+        embedded_bytes: bytes,
+        binary: Some(binary),
+    })
 }
 
 struct SsrScaffold {
@@ -732,7 +917,7 @@ fn write_standalone_staged(
                 .file_name()
                 .map(|name| format!("{APP_NAME}-{target}-{}", name.to_string_lossy()))
                 .unwrap_or_else(|| format!("{APP_NAME}-{target}"));
-            let dest = out_dir.join(file);
+            let dest = prepare_standalone_binary_dir(out_dir)?.join(file);
             publish_binary(&built, &dest)?;
             Some(dest)
         }
@@ -1124,9 +1309,24 @@ mod tests {
     #[test]
     fn scaffold_embeds_and_reports() {
         let dir = dist_fixture();
+        std::fs::write(dir.join("ferrite-app-logo.svg"), "<svg/>").unwrap();
+        std::fs::write(dir.join(APP_NAME), "public asset, not a generated binary").unwrap();
         let report = write_standalone(&dir, &options()).unwrap();
-        assert_eq!(report.files, 2);
-        assert!(report.binary.is_none());
+        assert_eq!(report.files, 4);
+        let binary = report.binary.expect("embedded runtime binary");
+        assert!(binary.is_file());
+        assert!(!binary.starts_with(&dir));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(APP_NAME)).unwrap(),
+            "public asset, not a generated binary"
+        );
+        let payload =
+            crate::standalone_payload::decode_executable_payload(&std::fs::read(binary).unwrap())
+                .unwrap()
+                .expect("embedded payload");
+        assert!(payload.ssr.is_none());
+        assert!(payload.assets.contains_key("/index.html"));
+        assert!(payload.assets.contains_key("/assets/a-1.js"));
         assert!(report.dir.join("Cargo.toml").is_file());
         assert!(report.dir.join("src/main.rs").is_file());
         let assets = std::fs::read_to_string(report.dir.join("src/assets.rs")).unwrap();
@@ -1136,7 +1336,20 @@ mod tests {
         assert!(report.dir.join("Dockerfile").is_file());
         // Second run refreshes gzips instead of stacking stale ones.
         let report = write_standalone(&dir, &options()).unwrap();
-        assert_eq!(report.files, 2);
+        assert_eq!(report.files, 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn relative_static_base_is_embedded_as_root() {
+        let dir = dist_fixture();
+        let report = write_standalone_with_base(&dir, &options(), "./").unwrap();
+        let binary = report.binary.expect("embedded runtime binary");
+        let payload =
+            crate::standalone_payload::decode_executable_payload(&std::fs::read(binary).unwrap())
+                .unwrap()
+                .expect("embedded payload");
+        assert_eq!(payload.base, "/");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

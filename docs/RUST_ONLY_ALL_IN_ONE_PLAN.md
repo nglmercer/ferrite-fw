@@ -249,10 +249,10 @@ without external Node.
 **Goal:** make the all-in-one distribution real.
 
 - Embed framework compiler payloads, templates, HMR client, SSR island client,
-  runtime metadata and standalone SDK inputs in the release binary.
+  runtime metadata and the standalone payload server in the release binary.
 - Publish reproducible Windows/Linux/macOS binaries, including musl where
   feasible.
-- Complete SDK provenance, signatures and artifact attestation.
+- Complete release-binary provenance, signatures and artifact attestation; keep legacy SDK scaffold provenance where that compatibility mode is selected.
 - Validate cross-target linker/toolchain prerequisites with executable fixtures.
 - Test installation from a clean directory, no project checkout, no compiler
   host and an empty `PATH`.

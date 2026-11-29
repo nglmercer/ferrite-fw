@@ -30,6 +30,7 @@ ferrite-docs = { workspace = true }
 ferrite-e2e = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+bytes = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
 reqwest = { workspace = true }

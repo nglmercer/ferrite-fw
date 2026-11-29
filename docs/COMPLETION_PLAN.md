@@ -80,10 +80,13 @@ Workspaces and in-project file links keep live source identities and relative
 editor views across relocation. Each local directory must have one peer context;
 conflicting views fail explicitly rather than overwriting one source directory.
 Use project-root installation for workspaces and file links.
-Standalone SSR scaffolds now retain the selected SDK lock, when available, and
-write `SDK-PROVENANCE.json` with manifest/source-lock hashes. The generated root
-may update its lock for its own package; these hashes identify inputs, not a signed
-SDK source snapshot or final binary.
+Standalone packaging now defaults to compiler-free executable payloads: the
+Ferrite binary appends a compressed asset/SSR payload to a copy of itself and
+boots that payload without Cargo, project sources or a compiler sidecar. The
+legacy explicit-SDK Rust scaffold remains available for source-auditing and
+cross-target compatibility; it retains the selected SDK lock, when available,
+and writes `SDK-PROVENANCE.json` with manifest/source-lock hashes. Those hashes
+identify inputs, not a signed SDK source snapshot or final binary.
 
 ## 4. Vue as the first complete framework profile
 
@@ -137,7 +140,8 @@ SDK source snapshot or final binary.
 ## 8. Packaging and distribution
 
 - [x] Existing executed custom-renderer SSR and static standalone binary acceptance on Linux.
-- [x] Seed standalone Cargo resolution from the explicit SDK lock and record manifest/source-lock hashes.
+- [x] Generate and execute compiler-free static, buffered SSR, streaming SSR and framework-islands standalone binaries with empty `PATH` on Linux.
+- [x] Seed legacy standalone Cargo resolution from the explicit SDK lock and record manifest/source-lock hashes.
 - [ ] Full SDK source provenance/signatures and final artifact attestation.
 - [x] Concurrent and atomic final binary publication with failure/rollback tests.
 - [ ] Windows/Linux/macOS release binaries, base paths, methods, assets and private-output checks.
@@ -166,7 +170,7 @@ python3 scripts/acceptance.py --profile frameworks --list
 FERRITE_CHROMIUM_PATH=/path/to/chrome FERRITE_FIREFOX_PATH=/path/to/firefox \
   python3 scripts/acceptance.py --profile frameworks
 
-# Slow generated binary build and HTTP execution.
+# Generated binary HTTP execution without a compiler sidecar.
 python3 scripts/acceptance.py --profile standalone
 
 # Release-binary performance smoke budgets; no browser or Node prerequisite.
@@ -177,9 +181,10 @@ Profiles: `core`, `runtime`, `frameworks`, `standalone`, `e2e`, `rust-only`, `pe
 logs default to `.ferrite/acceptance/`; select `--report /path/report.json` to
 retain another run. `--timeout` bounds each command. Browser and package/compiler
 prerequisites are explicit, never installed or substituted by the runner.
-The standalone profile requires the Cargo toolchains/dependencies used by the
-existing offline generated-binary fixture. Cross-platform execution is not inferred
-from a successful host build.
+The standalone profile uses Cargo only to build the Ferrite CLI under test; the
+generated application binaries themselves do not invoke Cargo or require a
+compiler sidecar. Cross-platform execution is not inferred from a successful
+host build.
 
 ## Runtime configuration
 

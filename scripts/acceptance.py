@@ -59,10 +59,10 @@ def plan(profile, performance_report=None):
         commands.append(["cargo", "test", "--locked", "-p", "ferrite-test", "--features", "rquickjs", "--test", "ssr_documents", "--test", "ssr_routes", "--test", "prerender"])
         for engine in ("chromium", "firefox"):
             commands.append(exact("ferrite-test", "ssr_islands", f"{engine}_framework_islands_dev_preview_and_static", "rquickjs"))
+        commands.append(["cargo", "build", "--locked", "-p", "ferrite-cli", "--features", "rquickjs"])
         commands.append(exact("ferrite-test", "ssr_islands", "standalone_framework_islands_without_node", "rquickjs"))
         commands.append(exact("ferrite-test", "standalone", "standalone_ssr_build_compiles_and_renders_without_node", "rquickjs"))
         if sys.platform.startswith("linux"):
-            commands.append(["cargo", "build", "--locked", "-p", "ferrite-cli", "--features", "rquickjs"])
             commands.append(exact("ferrite-test", "ssr_documents", "cli_streamed_documents_prerender_without_node", "rquickjs"))
     if profile in ("production", "all"):
         commands.append(["cargo", "test", "--locked", "-p", "ferrite-transform", "-p", "ferrite-bundler", "--lib"])
@@ -115,6 +115,7 @@ def plan(profile, performance_report=None):
             str(report),
         ])
     if profile in ("standalone", "all"):
+        commands.append(["cargo", "build", "--locked", "-p", "ferrite-cli", "--features", "rquickjs"])
         for name in ("standalone_build_compiles_and_serves", "standalone_ssr_build_compiles_and_renders_without_node"):
             commands.append(exact("ferrite-test", "standalone", name, "rquickjs"))
         if sys.platform.startswith("linux"):
@@ -190,6 +191,7 @@ def run(args):
         metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"], cwd=ROOT, env=env))
         executable = "ferrite.exe" if os.name == "nt" else "ferrite"
         env["FERRITE_CLI_PATH"] = str(Path(metadata["target_directory"]) / "debug" / executable)
+        env.setdefault("FERRITE_STANDALONE_TEMPLATE", env["FERRITE_CLI_PATH"])
         if any("--release" in command for command in commands if command[:2] == ["cargo", "build"] and "ferrite-cli" in command):
             env["FERRITE_RELEASE_CLI_PATH"] = str(Path(metadata["target_directory"]) / "release" / executable)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()

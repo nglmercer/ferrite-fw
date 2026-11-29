@@ -56,31 +56,44 @@ impl Builder {
             }
         }
         if has_server_entry && self.config.package.standalone {
-            let sdk = self.config.package.ssr_sdk.as_ref().ok_or_else(|| {
-                FerriteError::Build("SSR standalone requires explicit package.ssr_sdk pointing to a Ferrite SDK crate; build without standalone for preview".into())
-            })?;
             if !cfg!(feature = "rquickjs") {
                 return Err(FerriteError::Build(
                     "SSR standalone requires Ferrite built with the rquickjs feature".into(),
                 ));
             }
-            let sdk = if sdk.is_absolute() {
-                sdk.clone()
-            } else {
-                self.config.root.join(sdk)
-            };
             let opts = crate::package::StandaloneOptions {
                 embed_assets: self.config.package.embed_assets,
                 compress_assets: self.config.package.compress_assets,
                 target: self.config.package.target.clone(),
                 cargo: None,
             };
-            let sdk = crate::package::validate_ssr_standalone_inputs(
-                &opts,
-                &sdk,
-                &self.config.runtime,
-                &self.config.base,
-            )?;
+            let legacy_sdk = self
+                .config
+                .package
+                .ssr_sdk
+                .as_ref()
+                .map(|sdk| {
+                    let sdk = if sdk.is_absolute() {
+                        sdk.clone()
+                    } else {
+                        self.config.root.join(sdk)
+                    };
+                    crate::package::validate_ssr_standalone_inputs(
+                        &opts,
+                        &sdk,
+                        &self.config.runtime,
+                        &self.config.base,
+                    )
+                })
+                .transpose()?;
+            if legacy_sdk.is_none() {
+                self.config.ssr.validate_routes()?;
+                crate::package::validate_embedded_ssr_standalone_inputs(
+                    &opts,
+                    &self.config.runtime,
+                    &self.config.base,
+                )?;
+            }
             // Both environments must finish before embedding. Never build a static
             // scaffold first, which would omit or substitute the renderer.
             let mut config = self.config.clone();
@@ -97,9 +110,15 @@ impl Builder {
             let routes = self.config.ssr.clone();
             let base = self.config.base.clone();
             let package = tokio::task::spawn_blocking(move || {
-                crate::package::write_ssr_standalone_with_routes(
-                    &out, &opts, &sdk, &runtime, &base, &routes,
-                )
+                if let Some(sdk) = legacy_sdk {
+                    crate::package::write_ssr_standalone_with_routes(
+                        &out, &opts, &sdk, &runtime, &base, &routes,
+                    )
+                } else {
+                    crate::package::write_ssr_standalone_embedded_with_routes(
+                        &out, &opts, &runtime, &base, &routes,
+                    )
+                }
             })
             .await
             .map_err(|error| {
@@ -387,14 +406,14 @@ impl Builder {
                 cargo: None,
             };
             let out = out_dir.clone();
-            let report =
-                tokio::task::spawn_blocking(move || crate::package::write_standalone(&out, &opts))
-                    .await
-                    .map_err(|error| {
-                        ferrite_core::FerriteError::Build(format!(
-                            "standalone packaging failed: {error}"
-                        ))
-                    })??;
+            let base = config.base.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::package::write_standalone_with_base(&out, &opts, &base)
+            })
+            .await
+            .map_err(|error| {
+                ferrite_core::FerriteError::Build(format!("standalone packaging failed: {error}"))
+            })??;
             tracing::info!(
                 "standalone: {} files ({} bytes, {} embedded) → {}",
                 report.files,
@@ -665,13 +684,40 @@ mod standalone_tests {
         config
     }
 
+    #[cfg(feature = "rquickjs")]
     #[tokio::test]
-    async fn missing_sdk_fails_before_client_output() {
+    async fn embedded_ssr_standalone_does_not_require_sdk() {
         let root = tempfile::tempdir().unwrap();
         let config = project(root.path());
         let out = config.out_dir();
+        let reports = Builder::new(config, vec![]).build_app().await.unwrap();
+        assert_eq!(reports.len(), 2);
+        let binary = reports[1]
+            .standalone_binary
+            .as_ref()
+            .expect("embedded standalone binary");
+        assert!(binary.is_file());
+        let payload =
+            crate::standalone_payload::decode_executable_payload(&std::fs::read(binary).unwrap())
+                .unwrap()
+                .expect("embedded payload");
+        assert!(payload.ssr.is_some());
+        assert!(payload.assets.contains_key("/index.html"));
+        assert!(!out.join(crate::package::SCAFFOLD_DIR).exists());
+    }
+
+    #[cfg(feature = "rquickjs")]
+    #[tokio::test]
+    async fn cross_target_without_template_fails_before_client_output() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = project(root.path());
+        config.package.target = Some("x86_64-unknown-linux-musl".into());
+        let out = config.out_dir();
         let error = Builder::new(config, vec![]).build_app().await.unwrap_err();
-        assert!(error.to_string().contains("package.ssr_sdk"), "{error}");
+        assert!(
+            error.to_string().contains("FERRITE_STANDALONE_TEMPLATE"),
+            "{error}"
+        );
         assert!(!out.exists());
     }
 

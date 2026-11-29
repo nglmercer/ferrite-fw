@@ -13,6 +13,15 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
+    if let Some(()) = match ferrite::standalone_payload::serve_current_embedded().await {
+        Ok(served) => served,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    } {
+        return;
+    }
     let cli = Cli::parse();
     init_logging(&cli.log_level);
     let result = match cli.command {

@@ -306,7 +306,7 @@ async fn firefox_framework_islands_dev_preview_and_static() {
 }
 
 #[tokio::test]
-#[ignore = "offline official framework packages, offline generated Cargo binary and both browsers"]
+#[ignore = "offline official framework packages, embedded standalone binary and both browsers"]
 async fn standalone_framework_islands_without_node() {
     let p = fixture();
     install_offline_fixture(&p.root).await;
@@ -317,30 +317,17 @@ async fn standalone_framework_islands_without_node() {
     .await
     .unwrap();
     builder.config.package.standalone = true;
-    builder.config.package.ssr_sdk =
-        Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrite"));
-    builder.build_app().await.unwrap();
-    let target = std::env::var_os("FERRITE_STANDALONE_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-    let status = std::process::Command::new("cargo")
-        .args(["build", "--offline", "--manifest-path"])
-        .arg(p.root.join("dist/standalone/Cargo.toml"))
-        .env("CARGO_TARGET_DIR", &target)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let reports = builder.build_app().await.unwrap();
+    let built = reports
+        .iter()
+        .find_map(|report| report.standalone_binary.as_ref())
+        .expect("embedded standalone binary");
+    assert!(built.is_file(), "{}", built.display());
     let cwd = tempfile::tempdir().unwrap();
     let binary = cwd
         .path()
         .join(format!("server{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(
-        target
-            .join("debug")
-            .join(format!("ferrite-app{}", std::env::consts::EXE_SUFFIX)),
-        &binary,
-    )
-    .unwrap();
+    std::fs::copy(built, &binary).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);

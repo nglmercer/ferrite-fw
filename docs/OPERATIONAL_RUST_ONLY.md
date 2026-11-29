@@ -46,8 +46,8 @@ The profile intentionally does not require Node. It currently proves the parts
 that can execute without it: compiler-host reporting, generated vanilla
 applications in real Chromium/Firefox, generated React dev/refresh, client and SSR production builds/previews plus embedded Vue
 client and SSR production builds/previews using only checked-in pinned package tarballs,
-embedded Svelte dev/HMR and SSR production builds/previews, production module-worker, WASM and URL-asset packaging/execution, framework islands in dev/preview/prerender, embedded SSR packaging, streamed prerendering and standalone streaming
-recovery. The generated tests run
+embedded Svelte dev/HMR and SSR production builds/previews, production module-worker, WASM and URL-asset packaging/execution, framework islands in dev/preview/prerender, compiler-free embedded static/SSR/streaming standalone binaries, streamed prerendering and standalone streaming
+recovery. Standalone output is a copy of the Ferrite executable with an appended compressed asset/renderer payload; it boots without project sources, Cargo or a compiler sidecar. The generated tests run
 their Ferrite child processes with an empty `PATH`.
 
 The profile is a stronger baseline, not final production proof. Vue and Svelte
