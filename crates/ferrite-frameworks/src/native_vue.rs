@@ -161,6 +161,7 @@ fn assemble_output(
     server: bool,
 ) -> Result<CompileResult> {
     let mut pieces = Vec::new();
+    let has_template = output.template.is_some();
     let mut script = output
         .script
         .map(|script| script.code)
@@ -251,8 +252,13 @@ fn assemble_output(
         ));
     }
     if request.development && !server {
-        let signature_seed =
-            serde_json::json!([signature_script, css_modules, has_scoped_styles,]).to_string();
+        let signature_seed = serde_json::json!([
+            signature_script,
+            css_modules,
+            has_scoped_styles,
+            has_template
+        ])
+        .to_string();
         pieces.push(hmr_code(&scope_id, &signature_seed));
     }
     pieces.push("export default __sfc__;\n".into());
@@ -478,6 +484,21 @@ mod tests {
                 .to_string()
         };
         assert_eq!(signature(&first), signature(&second));
+    }
+
+    #[test]
+    fn removing_template_changes_hmr_signature() {
+        let with_template = compile_details(component_source("first"), false, true).code;
+        let without_template_source = "<script setup>\nimport { ref } from 'vue';\nconst count = ref(0);\n</script>\n<style scoped>button { color: red; }</style>\n".to_string();
+        let without_template = compile_details(without_template_source, false, true).code;
+        let signature = |code: &str| {
+            code.split("__sfc__.__ferriteHmrSignature = ")
+                .nth(1)
+                .and_then(|rest| rest.split(';').next())
+                .unwrap()
+                .to_string()
+        };
+        assert_ne!(signature(&with_template), signature(&without_template));
     }
 
     #[test]
