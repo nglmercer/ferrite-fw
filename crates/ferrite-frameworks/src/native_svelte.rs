@@ -16,7 +16,7 @@ use ferrite_npm::Lockfile;
 use oxc_ast_visit::Visit as _;
 use oxc_span::GetSpan as _;
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use svelte_syntax::ast::modern::{
     Attribute, AttributeValue, AttributeValueKind, Fragment, Node, RegularElement,
@@ -361,6 +361,7 @@ struct ClientCodegen<'a> {
     source: &'a str,
     counter: usize,
     operations: String,
+    last_dynamic_siblings: HashMap<String, (usize, String)>,
 }
 
 impl<'a> ClientCodegen<'a> {
@@ -377,6 +378,7 @@ impl<'a> ClientCodegen<'a> {
             source,
             counter: 0,
             operations: String::new(),
+            last_dynamic_siblings: HashMap::new(),
         }
     }
     fn var(&mut self, prefix: &str) -> String {
@@ -428,10 +430,25 @@ impl<'a> ClientCodegen<'a> {
         let dynamic = element_needs_dynamic(element);
         let variable = dynamic.then(|| {
             let variable = self.var("el");
-            self.operations.push_str(&format!(
-                "\tvar {variable} = {};\n",
-                access(parent, index, parent_root)
-            ));
+            let access =
+                if let Some((previous_index, previous)) = self.last_dynamic_siblings.get(parent) {
+                    if index <= *previous_index {
+                        return "internal error: dynamic siblings were compiled out of order"
+                            .to_string();
+                    }
+                    let count = index - *previous_index;
+                    if count == 1 {
+                        format!("$.sibling({previous})")
+                    } else {
+                        format!("$.sibling({previous}, {count})")
+                    }
+                } else {
+                    access(parent, index, parent_root)
+                };
+            self.operations
+                .push_str(&format!("\tvar {variable} = {access};\n"));
+            self.last_dynamic_siblings
+                .insert(parent.to_string(), (index, variable.clone()));
             variable
         });
         let mut html = String::new();
@@ -1589,6 +1606,33 @@ let count: number = $state(0);
         .unwrap_err()
         .to_string();
         assert!(error.contains("complex CSS selector"), "{error}");
+    }
+
+    #[test]
+    fn dynamic_siblings_are_anchored_to_prior_sibling_for_hydration() {
+        let source = "<script>let a = $state(0); let b = $state(0);</script><div><button onclick={() => a += 1}>{a}</button><button onclick={() => b += 1}>{b}</button></div>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("var el_2 = $.child(el_1);"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.code.contains("var el_4 = $.sibling(el_2);"),
+            "{}",
+            result.code
+        );
+        assert!(
+            !result
+                .code
+                .contains("var el_4 = $.sibling($.child(el_1), 1)"),
+            "{}",
+            result.code
+        );
     }
 
     #[test]
