@@ -427,6 +427,12 @@ fn find_state_calls(source: &str) -> std::result::Result<Vec<StateCall>, String>
             index += 2;
             continue;
         }
+        if byte == b'/' {
+            if let Some(end) = regex_literal_end(source, index) {
+                index = end + 1;
+                continue;
+            }
+        }
         if byte == b'{' {
             depth += 1;
             index += 1;
@@ -466,6 +472,52 @@ fn find_state_calls(source: &str) -> std::result::Result<Vec<StateCall>, String>
     Ok(result)
 }
 
+fn regex_literal_end(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(start) != Some(&b'/') {
+        return None;
+    }
+    let mut previous = start;
+    while previous > 0 && bytes[previous - 1].is_ascii_whitespace() {
+        previous -= 1;
+    }
+    if previous > 0 {
+        let byte = bytes[previous - 1];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b')' | b']' | b'}') {
+            let word_start = source[..previous]
+                .rfind(|char: char| !(char.is_ascii_alphanumeric() || char == '_' || char == '$'))
+                .map(|at| at + 1)
+                .unwrap_or(0);
+            let word = &source[word_start..previous];
+            if !matches!(
+                word,
+                "return" | "typeof" | "instanceof" | "in" | "of" | "new" | "delete" | "void"
+            ) {
+                return None;
+            }
+        }
+    }
+    let mut index = start + 1;
+    let mut in_class = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'[' => {
+                in_class = true;
+                index += 1;
+            }
+            b']' => {
+                in_class = false;
+                index += 1;
+            }
+            b'/' if !in_class => return Some(index),
+            b'\n' => return None,
+            _ => index += 1,
+        }
+    }
+    None
+}
+
 fn find_matching_paren(source: &str, open: usize) -> std::result::Result<usize, String> {
     let bytes = source.as_bytes();
     let mut depth = 0usize;
@@ -502,6 +554,12 @@ fn find_matching_paren(source: &str, open: usize) -> std::result::Result<usize, 
             }
             index += 2;
             continue;
+        }
+        if byte == b'/' {
+            if let Some(end) = regex_literal_end(source, index) {
+                index = end + 1;
+                continue;
+            }
         }
         if byte == b'(' {
             depth += 1;
@@ -1857,6 +1915,22 @@ let count: number = $state(0);
         assert!(import_at < function_at, "{}", result.code);
         assert!(
             result.code.contains("format($.get(count))"),
+            "{}",
+            result.code
+        );
+    }
+
+    #[test]
+    fn regex_literals_in_state_initializers_compile() {
+        let source =
+            "<script>let pattern = $state(/[{(]+\\/text/);</script><p>{pattern.source}</p>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("$.state(/[{(]+\\/text/)"),
             "{}",
             result.code
         );
