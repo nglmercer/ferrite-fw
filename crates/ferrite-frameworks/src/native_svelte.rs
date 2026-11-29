@@ -160,7 +160,6 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
     )?;
     let state_vars = script.state_vars.clone();
     let server = matches!(request.target, crate::compiler_host::CompileTarget::Server);
-    let component = component_name(&request.filename);
     let code = if server {
         let body = render_ssr_fragment(
             &root_ast.fragment,
@@ -961,6 +960,7 @@ struct StateReference {
     name: String,
     write: bool,
     shorthand: bool,
+    new_callee: bool,
 }
 
 #[derive(Clone)]
@@ -1005,7 +1005,31 @@ impl<'a> oxc_ast_visit::Visit<'a> for ExpressionVisitor<'_, '_> {
                 name: identifier.name.to_string(),
                 write,
                 shorthand: false,
+                new_callee: false,
             });
+        }
+    }
+
+    fn visit_new_expression(&mut self, expression: &oxc_ast::ast::NewExpression<'a>) {
+        let mut walk_callee = true;
+        if let oxc_ast::ast::Expression::Identifier(identifier) = &expression.callee {
+            if self.unresolved_state(identifier) {
+                self.rewrite.references.push(StateReference {
+                    start: identifier.span.start as usize,
+                    end: identifier.span.end as usize,
+                    name: identifier.name.to_string(),
+                    write: false,
+                    shorthand: false,
+                    new_callee: true,
+                });
+                walk_callee = false;
+            }
+        }
+        if walk_callee {
+            self.visit_expression(&expression.callee);
+        }
+        for argument in expression.arguments.iter() {
+            self.visit_argument(argument);
         }
     }
 
@@ -1019,6 +1043,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for ExpressionVisitor<'_, '_> {
                         name: identifier.name.to_string(),
                         write: false,
                         shorthand: true,
+                        new_callee: false,
                     });
                     return;
                 }
@@ -1110,6 +1135,8 @@ fn analyze_state_expression(
 fn state_reference_replacement(reference: &StateReference) -> String {
     if reference.shorthand {
         format!("{0}: $.get({0})", reference.name)
+    } else if reference.new_callee {
+        format!("($.get({}))", reference.name)
     } else {
         format!("$.get({})", reference.name)
     }
@@ -1152,6 +1179,7 @@ fn rewrite_state_expression(
             name: reference.name.clone(),
             write: reference.write,
             shorthand: reference.shorthand,
+            new_callee: reference.new_callee,
         });
     }
     // Any write reference that is not the simple left-hand side of a supported
@@ -1262,7 +1290,31 @@ impl<'a> oxc_ast_visit::Visit<'a> for ScriptVisitor<'_, '_> {
                 name: identifier.name.to_string(),
                 write,
                 shorthand: false,
+                new_callee: false,
             });
+        }
+    }
+
+    fn visit_new_expression(&mut self, expression: &oxc_ast::ast::NewExpression<'a>) {
+        let mut walk_callee = true;
+        if let oxc_ast::ast::Expression::Identifier(identifier) = &expression.callee {
+            if self.resolved_state(identifier) {
+                self.rewrite.references.push(StateReference {
+                    start: identifier.span.start as usize,
+                    end: identifier.span.end as usize,
+                    name: identifier.name.to_string(),
+                    write: false,
+                    shorthand: false,
+                    new_callee: true,
+                });
+                walk_callee = false;
+            }
+        }
+        if walk_callee {
+            self.visit_expression(&expression.callee);
+        }
+        for argument in expression.arguments.iter() {
+            self.visit_argument(argument);
         }
     }
 
@@ -1276,6 +1328,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for ScriptVisitor<'_, '_> {
                         name: identifier.name.to_string(),
                         write: false,
                         shorthand: true,
+                        new_callee: false,
                     });
                     return;
                 }
@@ -1720,33 +1773,6 @@ fn is_void(name: &str) -> bool {
     )
 }
 
-fn component_name(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("Component");
-    let mut output = String::new();
-    for part in stem.split(|char: char| !char.is_alphanumeric()) {
-        if part.is_empty() {
-            continue;
-        }
-        let mut chars = part.chars();
-        if let Some(first) = chars.next() {
-            output.extend(first.to_uppercase());
-            output.push_str(chars.as_str());
-        }
-    }
-    if output.is_empty()
-        || output
-            .chars()
-            .next()
-            .is_some_and(|char| char.is_ascii_digit())
-    {
-        output.insert(0, 'C');
-    }
-    output
-}
-
 fn escape_template(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -1915,6 +1941,21 @@ let count: number = $state(0);
         assert!(import_at < function_at, "{}", result.code);
         assert!(
             result.code.contains("format($.get(count))"),
+            "{}",
+            result.code
+        );
+    }
+
+    #[test]
+    fn new_state_constructor_reads_are_parenthesized() {
+        let source = "<script>let Model = $state(null);</script><button onclick={() => new Model()}>x</button>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("new ($.get(Model))()"),
             "{}",
             result.code
         );
