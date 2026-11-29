@@ -38,7 +38,7 @@ impl InstallPlatform {
 
 #[cfg(target_os = "linux")]
 fn host_linux_libc() -> &'static str {
-    for executable in ["/bin/sh", "/usr/bin/env", "/bin/bash", "/proc/1/exe"] {
+    for executable in ["/bin/sh", "/usr/bin/env", "/bin/bash"] {
         if let Some(libc) = read_elf_head(executable)
             .ok()
             .as_deref()
@@ -53,7 +53,7 @@ fn host_linux_libc() -> &'static str {
             return libc;
         }
     }
-    if let Some(libc) = libc_from_installed_loader() {
+    if let Some(libc) = libc_from_os_release().or_else(libc_from_installed_loader) {
         return libc;
     }
     if cfg!(target_env = "musl") {
@@ -91,6 +91,56 @@ fn libc_from_executables_in(directory: impl AsRef<Path>) -> Option<&'static str>
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn libc_from_os_release() -> Option<&'static str> {
+    for path in ["/etc/os-release", "/usr/lib/os-release"] {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            if let Some(libc) = libc_from_os_release_contents(&contents) {
+                return Some(libc);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn libc_from_os_release_contents(contents: &str) -> Option<&'static str> {
+    let mut identifiers = String::new();
+    for line in contents.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            if matches!(key, "ID" | "ID_LIKE") {
+                identifiers.push(' ');
+                identifiers.push_str(&value.trim_matches('"').to_ascii_lowercase());
+            }
+        }
+    }
+    let identifiers = identifiers.split_whitespace().collect::<Vec<_>>();
+    if identifiers
+        .iter()
+        .any(|id| matches!(*id, "alpine" | "musl"))
+    {
+        Some("musl")
+    } else if identifiers.iter().any(|id| {
+        matches!(
+            *id,
+            "debian"
+                | "ubuntu"
+                | "fedora"
+                | "rhel"
+                | "centos"
+                | "rocky"
+                | "alma"
+                | "arch"
+                | "suse"
+                | "opensuse"
+        )
+    }) {
+        Some("glibc")
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -342,6 +392,17 @@ mod tests {
         bytes[96..104].copy_from_slice(&(interpreter.len() as u64 + 1).to_le_bytes());
         bytes[128..128 + interpreter.len()].copy_from_slice(interpreter.as_bytes());
         bytes
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_release_distinguishes_musl_and_glibc_families() {
+        assert_eq!(libc_from_os_release_contents("ID=alpine\n"), Some("musl"));
+        assert_eq!(
+            libc_from_os_release_contents("ID=ubuntu\nID_LIKE=debian\n"),
+            Some("glibc")
+        );
+        assert_eq!(libc_from_os_release_contents("ID=gentoo\n"), None);
     }
 
     #[cfg(target_os = "linux")]
