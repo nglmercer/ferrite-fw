@@ -180,7 +180,13 @@ fn assemble_output(
 ) -> Result<CompileResult> {
     let mut pieces: Vec<(String, Option<String>)> = Vec::new();
     let has_template = output.template.is_some();
-    let script_map = output
+    let script_is_ts = output.script.as_ref().is_some_and(|script| {
+        script
+            .attrs
+            .iter()
+            .any(|(name, value)| name == "lang" && value == "ts")
+    });
+    let mut script_map = output
         .script
         .as_ref()
         .map(|script| script.source_map.clone())
@@ -190,6 +196,9 @@ fn assemble_output(
         .map(|script| script.code)
         .unwrap_or_else(|| "const __sfc__ = {};\n".into());
     strip_default_export(&mut script, &request.filename)?;
+    if script_is_ts {
+        strip_residual_typescript(&mut script, &mut script_map, &request.filename)?;
+    }
     terminate_script(&mut script);
     let signature_script = script.clone();
     pieces.push((script, script_map));
@@ -539,6 +548,30 @@ fn contains_identifier(source: &str, identifier: &str) -> bool {
         })
 }
 
+fn strip_residual_typescript(
+    code: &mut String,
+    map: &mut Option<String>,
+    filename: &Path,
+) -> Result<()> {
+    use ferrite_transform::{JsCompiler, OxcCompiler, OxcOptions, TransformRequest};
+
+    let compiler = OxcCompiler::new(OxcOptions::default());
+    let id = filename.to_string_lossy().into_owned();
+    let mut request = TransformRequest::new(id, code.clone(), ferrite_core::ModuleType::Ts);
+    request.sourcemap = true;
+    let transformed = compiler.transform(request)?;
+    *map = match (transformed.map, map.take()) {
+        (Some(outer), Some(inner)) => Some(ferrite_transform::chain_source_maps(
+            &outer.mappings,
+            &inner,
+        )?),
+        (Some(outer), None) => Some(outer.mappings),
+        (None, inner) => inner,
+    };
+    *code = transformed.code;
+    Ok(())
+}
+
 fn terminate_script(script: &mut String) {
     if script
         .chars()
@@ -697,6 +730,14 @@ mod tests {
             .unwrap_err();
             assert!(error.to_string().contains("Unclosed block"), "{error}");
         }
+    }
+
+    #[test]
+    fn strips_typescript_left_in_generated_scripts() {
+        let mut code = "const count = ref<number>(0);\n".to_string();
+        let mut map = None;
+        strip_residual_typescript(&mut code, &mut map, Path::new("/src/App.vue")).unwrap();
+        assert!(!code.contains("<number>"), "{code}");
     }
 
     #[test]
