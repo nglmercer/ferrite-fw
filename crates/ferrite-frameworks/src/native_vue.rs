@@ -409,6 +409,28 @@ fn css_has_unclosed_block(css: &str) -> bool {
     depth > 0
 }
 
+fn find_style_close(source: &str, from: usize) -> Option<(usize, usize)> {
+    const MARKER: &str = "</style";
+    let mut search = from;
+    while let Some(relative) = source[search..].find(MARKER) {
+        let start = search + relative;
+        let name_end = start + MARKER.len();
+        let delimiter = source.as_bytes().get(name_end).copied();
+        let is_end_tag = matches!(
+            delimiter,
+            Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+        );
+        if is_end_tag {
+            let close_end = source[name_end..]
+                .find('>')
+                .map(|index| name_end + index + 1)?;
+            return Some((start, close_end));
+        }
+        search = start + 1;
+    }
+    None
+}
+
 fn style_contents(source: &str) -> Vec<(usize, usize, &str)> {
     let bytes = source.as_bytes();
     let mut blocks = Vec::new();
@@ -421,10 +443,8 @@ fn style_contents(source: &str) -> Vec<(usize, usize, &str)> {
         let tag_close = tag_start + tag_close;
         let self_closing = source[..tag_close].trim_end().ends_with('/');
         let content_start = tag_close + 1;
-        let close_tag = source[content_start..]
-            .find("</style")
-            .map(|index| content_start + index);
-        let content_end = close_tag.unwrap_or(source.len());
+        let close_tag = find_style_close(source, content_start);
+        let content_end = close_tag.map(|(start, _)| start).unwrap_or(source.len());
         if !self_closing {
             let line = bytes[..content_start]
                 .iter()
@@ -441,10 +461,10 @@ fn style_contents(source: &str) -> Vec<(usize, usize, &str)> {
                 &source[content_start..content_end],
             ));
         }
-        if close_tag.is_none() {
+        let Some((_, after_close)) = close_tag else {
             break;
-        }
-        offset = content_end + "</style>".len();
+        };
+        offset = after_close;
     }
     blocks
 }
@@ -676,6 +696,17 @@ mod tests {
             )
             .unwrap_err();
             assert!(error.to_string().contains("Unclosed block"), "{error}");
+        }
+    }
+
+    #[test]
+    fn css_strings_that_only_prefix_style_end_tags_do_not_close_styles() {
+        for terminator in ["</stylesheet>", "</styleé>"] {
+            compile_details(
+                format!("<script setup>const count = 1;</script>\n<template><button>{{{{ count }}}}</button></template>\n<style>button {{ content: \"{terminator}\"; color: red; }}</style>\n"),
+                false,
+                false,
+            );
         }
     }
 
