@@ -956,13 +956,17 @@ fn attribute_values_expression(
     let mut output = String::from("`");
     for part in values {
         match part {
-            AttributeValue::Text(text) => output.push_str(&escape_template(&text.raw)),
+            AttributeValue::Text(text) => output.push_str(&escape_template(&text.data)),
             AttributeValue::ExpressionTag(tag) => {
                 let mut expression = expression_source(source, &tag.expression).to_string();
                 if client {
                     expression = rewrite_state_expression(&expression, state_vars, proxied_states)?;
                 }
-                output.push_str(&format!("${{({expression})}}"));
+                if client {
+                    output.push_str(&format!("${{({expression}) ?? ''}}"));
+                } else {
+                    output.push_str(&format!("${{$.stringify({expression})}}"));
+                }
             }
         }
     }
@@ -2751,6 +2755,30 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
                 .contains("$.attr('disabled', off, true)"),
             "{}",
             uppercase_server.code
+        );
+    }
+    #[test]
+    fn mixed_dynamic_attributes_decode_entities_and_empty_nullish_parts() {
+        let source = "<script>let part = $state(null);</script><a href=\"x{part}&amp;y\">x</a>";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            client.code.contains("`x${($.get(part)) ?? ''}&y`"),
+            "{}",
+            client.code
+        );
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(
+            server.code.contains("`x${$.stringify(part)}&y`"),
+            "{}",
+            server.code
         );
     }
 }
