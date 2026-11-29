@@ -2310,7 +2310,7 @@ let count: number = $state(0);
             client.code
         );
         assert!(
-            client.code.contains("`value ${($.get(id))}`"),
+            client.code.contains("`value ${($.get(id)) ?? ''}`"),
             "{}",
             client.code
         );
@@ -2332,7 +2332,7 @@ let count: number = $state(0);
         assert!(
             server
                 .code
-                .contains("${$.attr('data-label', `value ${(id)}`)}"),
+                .contains("${$.attr('data-label', `value ${$.stringify(id)}`)}"),
             "{}",
             server.code
         );
