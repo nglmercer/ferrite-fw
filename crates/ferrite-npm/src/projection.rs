@@ -164,12 +164,19 @@ pub fn validate_editor_destination(project_root: &Path) -> Result<()> {
     )?;
     Ok(())
 }
-fn link_targets_equivalent(actual: &Path, expected: &Path, relative_base: &Path) -> bool {
+pub(crate) fn link_targets_equivalent(
+    actual: &Path,
+    expected: &Path,
+    relative_base: &Path,
+) -> bool {
     let actual_absolute = if actual.is_absolute() {
         actual.to_path_buf()
     } else {
         relative_base.join(actual)
     };
+    if actual_absolute == expected {
+        return true;
+    }
     match (
         std::fs::canonicalize(actual_absolute),
         std::fs::canonicalize(expected),

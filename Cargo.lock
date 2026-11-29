@@ -958,6 +958,7 @@ dependencies = [
  "ferrite-runtime",
  "ferrite-transform",
  "flate2",
+ "junction",
  "oxc_sourcemap",
  "rustix",
  "serde",

@@ -606,6 +606,40 @@ impl CreationTarget {
             .prefix(".ferrite-create-")
             .tempdir_in(parent)?)
     }
+
+    #[cfg(target_os = "windows")]
+    fn retarget_staged_absolute_links(&self, stage: &tempfile::TempDir) -> Result<()> {
+        let stage_root = stage.path().canonicalize()?;
+        let final_root = self.canonical_parent.join(Path::new(&self.name));
+        let mut pending = vec![stage.path().to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                let metadata = std::fs::symlink_metadata(&path)?;
+                if metadata.file_type().is_symlink() {
+                    let target = std::fs::read_link(&path)?;
+                    if !target.is_absolute() {
+                        continue;
+                    }
+                    let canonical_target = target.canonicalize()?;
+                    if let Ok(relative) = canonical_target.strip_prefix(&stage_root) {
+                        let retargeted = final_root.join(relative);
+                        std::fs::remove_dir(&path)?;
+                        junction::create(&retargeted, &path).map_err(|error| {
+                            FerriteError::Other(format!(
+                                "cannot retarget Windows project junction `{}`: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    }
+                } else if metadata.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn publish(&self, stage: &tempfile::TempDir) -> Result<()> {
         self.verify_parent()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -627,6 +661,7 @@ impl CreationTarget {
         }
         #[cfg(target_os = "windows")]
         {
+            self.retarget_staged_absolute_links(stage)?;
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
             let wide = |path: &Path| {
