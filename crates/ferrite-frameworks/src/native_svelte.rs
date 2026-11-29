@@ -249,22 +249,6 @@ fn prepare_script(
             )));
         }
     }
-    let state_declaration = Regex::new(
-        r"(?:let|const|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[^=;]+)?=\s*\$state\(",
-    )
-    .unwrap();
-    let declared_states = state_declaration
-        .captures_iter(raw)
-        .map(|captures| captures[1].to_string())
-        .collect::<Vec<_>>();
-    for variable in &declared_states {
-        if count_identifier_occurrences(raw, variable) != 1 {
-            return Err(FerriteError::Build(format!(
-                "{}: state variable `{variable}` is read or written in the component script; Rust-native Svelte currently supports `$state` only when script-side reactive access is not needed",
-                filename.display()
-            )));
-        }
-    }
     if has_top_level_keyword(raw, "import") || has_top_level_keyword(raw, "export") {
         return Err(FerriteError::Build(format!(
             "{}: imports and exports in component scripts are not yet supported by the Rust-native Svelte compiler",
@@ -292,6 +276,8 @@ fn prepare_script(
     server.push_str(&raw[cursor..]);
     let client = strip_typescript(client, typescript, filename)?;
     let server = strip_typescript(server, typescript, filename)?;
+    let client = rewrite_script_state_references(&client, &state_vars)
+        .map_err(|message| FerriteError::Build(format!("{}: {message}", filename.display())))?;
     Ok(PreparedScript {
         client,
         server,
@@ -318,26 +304,6 @@ fn strip_typescript(code: String, typescript: bool, filename: &Path) -> Result<S
     let mut request = TransformRequest::new(id, code, ModuleType::Ts);
     request.typescript_only_remove_type_imports = true;
     Ok(compiler.transform(request)?.code)
-}
-
-fn count_identifier_occurrences(source: &str, name: &str) -> usize {
-    let mut count = 0;
-    let mut index = 0;
-    while let Some(relative) = source[index..].find(name) {
-        let at = index + relative;
-        let before = source[..at].chars().next_back();
-        let after = source[at + name.len()..].chars().next();
-        let boundary_before = before.is_none_or(|char| {
-            !(char.is_alphanumeric() || char == '_' || char == '$' || char == '.')
-        });
-        let boundary_after =
-            after.is_none_or(|char| !(char.is_alphanumeric() || char == '_' || char == '$'));
-        if boundary_before && boundary_after {
-            count += 1;
-        }
-        index = at + name.len();
-    }
-    count
 }
 
 fn find_code_token(source: &str, token: &str) -> Vec<usize> {
@@ -997,6 +963,210 @@ fn rewrite_state_expression(
     Ok(output)
 }
 
+struct ScriptVisitor<'s, 'v> {
+    scoping: &'s oxc_semantic::Scoping,
+    state_vars: &'v BTreeSet<String>,
+    state_symbols: &'v [oxc_syntax::symbol::SymbolId],
+    rewrite: ExpressionRewrite,
+}
+
+impl ScriptVisitor<'_, '_> {
+    fn resolved_state(&self, identifier: &oxc_ast::ast::IdentifierReference<'_>) -> bool {
+        if !self.state_vars.contains(identifier.name.as_str()) {
+            return false;
+        }
+        identifier
+            .reference_id
+            .get()
+            .and_then(|id| self.scoping.get_reference(id).symbol_id())
+            .is_some_and(|symbol| self.state_symbols.contains(&symbol))
+    }
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for ScriptVisitor<'_, '_> {
+    fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
+        if self.resolved_state(identifier) {
+            let write = identifier
+                .reference_id
+                .get()
+                .is_some_and(|id| self.scoping.get_reference(id).is_write());
+            self.rewrite.references.push(StateReference {
+                start: identifier.span.start as usize,
+                end: identifier.span.end as usize,
+                name: identifier.name.to_string(),
+                write,
+            });
+        }
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
+        if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) =
+            &assignment.left
+        {
+            if self.resolved_state(identifier) {
+                let operator = assignment.operator.as_str().to_string();
+                if matches!(
+                    operator.as_str(),
+                    "=" | "+="
+                        | "-="
+                        | "*="
+                        | "/="
+                        | "%="
+                        | "**="
+                        | "<<="
+                        | ">>="
+                        | ">>>="
+                        | "&="
+                        | "|="
+                        | "^="
+                ) {
+                    self.rewrite.assignments.push(AssignmentRewrite {
+                        start: assignment.span.start as usize,
+                        end: assignment.span.end as usize,
+                        left_start: identifier.span.start as usize,
+                        right_start: assignment.right.span().start as usize,
+                        right_end: assignment.right.span().end as usize,
+                        name: identifier.name.to_string(),
+                        operator,
+                    });
+                } else {
+                    self.rewrite.unsupported_write = true;
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_update_expression(&mut self, update: &oxc_ast::ast::UpdateExpression<'a>) {
+        if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) =
+            &update.argument
+        {
+            if self.resolved_state(identifier) {
+                self.rewrite.unsupported_write = true;
+            }
+        }
+        oxc_ast_visit::walk::walk_update_expression(self, update);
+    }
+}
+
+fn rewrite_script_state_references(
+    script: &str,
+    state_vars: &BTreeSet<String>,
+) -> std::result::Result<String, String> {
+    if state_vars.is_empty() {
+        return Ok(script.to_string());
+    }
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, script, oxc_span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err("component script is not valid JavaScript after TypeScript stripping".into());
+    }
+    let scoping = oxc_semantic::SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic
+        .into_scoping();
+    let state_symbols = scoping
+        .symbol_ids()
+        .filter(|symbol| {
+            state_vars.contains(scoping.symbol_name(*symbol))
+                && scoping.symbol_scope_id(*symbol) == scoping.root_scope_id()
+        })
+        .collect::<Vec<_>>();
+    if state_symbols.len() != state_vars.len() {
+        return Err(
+            "state declarations must be unique top-level variables for Rust-native Svelte reactivity"
+                .into(),
+        );
+    }
+    let mut visitor = ScriptVisitor {
+        scoping: &scoping,
+        state_vars,
+        state_symbols: &state_symbols,
+        rewrite: ExpressionRewrite::default(),
+    };
+    visitor.visit_program(&parsed.program);
+    let analysis = visitor.rewrite;
+    if analysis.unsupported_write {
+        return Err("reactive assignments currently support simple identifier assignment operators; update expressions, destructuring, logical assignment, and member writes are not yet supported".into());
+    }
+    if analysis.references.is_empty() && analysis.assignments.is_empty() {
+        return Ok(script.to_string());
+    }
+    let reads = analysis.references;
+    let assignments = analysis.assignments;
+    for reference in reads.iter().filter(|reference| reference.write) {
+        if !assignments
+            .iter()
+            .any(|assignment| assignment.left_start == reference.start)
+        {
+            return Err(
+                "reactive writes are currently limited to simple identifier assignments".into(),
+            );
+        }
+    }
+    let rewrite_reads_in = |text: &str, base: usize| -> String {
+        let mut relevant = reads
+            .iter()
+            .filter(|reference| {
+                !reference.write && reference.start >= base && reference.end <= base + text.len()
+            })
+            .collect::<Vec<_>>();
+        relevant.sort_by_key(|reference| reference.start);
+        let mut output = String::new();
+        let mut cursor = 0;
+        for reference in relevant {
+            let start = reference.start - base;
+            let end = reference.end - base;
+            output.push_str(&text[cursor..start]);
+            output.push_str(&format!("$.get({})", reference.name));
+            cursor = end;
+        }
+        output.push_str(&text[cursor..]);
+        output
+    };
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for assignment in &assignments {
+        let right = script
+            .get(assignment.right_start..assignment.right_end)
+            .ok_or_else(|| "internal reactive assignment span mismatch".to_string())?;
+        let right = rewrite_reads_in(right, assignment.right_start);
+        let value = if assignment.operator == "=" {
+            right
+        } else {
+            let operator = assignment.operator.trim_end_matches('=');
+            format!("$.get({}) {operator} ({right})", assignment.name)
+        };
+        edits.push((
+            assignment.start,
+            assignment.end,
+            format!("$.set({}, {value})", assignment.name),
+        ));
+    }
+    for reference in reads.iter().filter(|reference| !reference.write) {
+        if assignments.iter().any(|assignment| {
+            reference.start >= assignment.start && reference.end <= assignment.end
+        }) {
+            continue;
+        }
+        edits.push((
+            reference.start,
+            reference.end,
+            format!("$.get({})", reference.name),
+        ));
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+    for pair in edits.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("overlapping reactive expressions are not yet supported".into());
+        }
+    }
+    let mut output = script.to_string();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        output.replace_range(start..end, &replacement);
+    }
+    Ok(output)
+}
+
 fn render_ssr_fragment(
     fragment: &Fragment,
     state_vars: &BTreeSet<String>,
@@ -1493,15 +1663,30 @@ let count: number = $state(0);
     }
 
     #[test]
-    fn script_state_mutation_fails_loudly_until_rewritten() {
-        let source = "<script>let count = $state(0); function inc() { count += 1 }</script><button onclick={inc}>{count}</button>";
-        let error = compile_svelte_core(
+    fn script_state_access_and_mutation_are_rewritten() {
+        let source = "<script>let count = $state(0); function inc() { count += 1 } function read() { return count * 2 } function shadow(count) { return count + 1 }</script><button onclick={inc}>{count}</button>";
+        let result = compile_svelte_core(
             Path::new("/project"),
             request(CompileTarget::Client, source),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("state variable `count`"), "{error}");
+        .unwrap();
+        assert!(
+            result.code.contains("$.set(count, $.get(count) + (1))"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result.code.contains("return $.get(count) * 2"),
+            "{}",
+            result.code
+        );
+        assert!(
+            result
+                .code
+                .contains("function shadow(count) { return count + 1 }"),
+            "{}",
+            result.code
+        );
     }
 
     #[test]
