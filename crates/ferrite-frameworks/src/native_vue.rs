@@ -1,0 +1,421 @@
+//! Initial Rust-native Vue compiler host using the Verter compiler pipeline.
+//! This host is experimental and independent of the embedded JavaScript compiler.
+
+use crate::compiler_host::{
+    selected_compiler_package, CompileRequest, CompileResult, Framework, FrameworkCompiler,
+};
+use async_trait::async_trait;
+use ferrite_core::{FerriteError, ModuleType, Result};
+use ferrite_npm::Lockfile;
+use std::path::{Path, PathBuf};
+use verter_core::compile::{
+    CodegenOptions, CompileDiagnosticSeverity, VerterCompileOptions, VerterCompileResult,
+};
+
+/// Rust-native Vue compiler. It compiles inside the Ferrite process without
+/// QuickJS, Node, or an embedded JavaScript compiler bundle.
+pub struct NativeVueCompilerHost {
+    root: PathBuf,
+    lock: Lockfile,
+    lock_path: PathBuf,
+    cache_identity: String,
+}
+
+impl NativeVueCompilerHost {
+    pub fn new(root: PathBuf, lock_path: PathBuf) -> Result<Self> {
+        let root = root.canonicalize()?;
+        let lock_path = if lock_path.is_absolute() {
+            lock_path
+        } else {
+            root.join(lock_path)
+        };
+        let lock = Lockfile::read(&lock_path)?;
+        let cache_identity = ferrite_core::Hash::of_str(
+            &serde_json::json!({
+                "lock": lock,
+                "host": "native-vue-verter",
+                "compiler": "verter_core-0.0.1-beta.1",
+            })
+            .to_string(),
+        )
+        .0;
+        Ok(Self {
+            root,
+            lock,
+            lock_path,
+            cache_identity,
+        })
+    }
+}
+
+#[async_trait]
+impl FrameworkCompiler for NativeVueCompilerHost {
+    fn cache_identity(&self) -> String {
+        self.cache_identity.clone()
+    }
+    fn root(&self) -> &Path {
+        &self.root
+    }
+    fn host_kind(&self) -> &'static str {
+        "native"
+    }
+
+    async fn compile(&self, request: CompileRequest) -> Result<CompileResult> {
+        if Lockfile::read(&self.lock_path)? != self.lock {
+            return Err(FerriteError::Build(
+                "compiler dependency graph changed; explicitly recreate the compiler host after installing".into(),
+            ));
+        }
+        if !matches!(request.framework, Framework::Vue) {
+            return Err(FerriteError::Build(
+                "native compilation currently supports Vue only".into(),
+            ));
+        }
+        if request.module {
+            return Err(FerriteError::Build(
+                "Vue module compilation is unavailable; use a .vue component".into(),
+            ));
+        }
+        let package = selected_compiler_package(&self.lock, &self.root, &request.filename, "vue")?;
+        let supported = crate::registry::VUE_NODE.framework_version;
+        if package.version != supported {
+            return Err(FerriteError::Build(format!(
+                "vue@{} native compiler host is unvalidated; this host currently validates {supported}",
+                package.version
+            )));
+        }
+        compile_vue_core(&self.root, request)
+    }
+}
+
+fn compile_vue_core(root: &Path, request: CompileRequest) -> Result<CompileResult> {
+    let server = matches!(request.target, crate::compiler_host::CompileTarget::Server);
+    let scope_id = ferrite_core::Hash::of_str(
+        &request
+            .filename
+            .strip_prefix(root)
+            .unwrap_or(&request.filename)
+            .to_string_lossy(),
+    )
+    .short(8);
+    let allocator = verter_oxc_allocator::Allocator::default();
+    let options = CodegenOptions {
+        filename: Some(request.filename.to_string_lossy().into_owned()),
+        is_production: !request.development,
+        component_id: Some(scope_id.clone()),
+        skip_source_map: true,
+        ..Default::default()
+    };
+    let verter_options = VerterCompileOptions {
+        force_js: true,
+        ssr: server,
+        ..Default::default()
+    };
+    let output =
+        verter_core::compile::compile(&request.source, &options, &verter_options, &allocator);
+    validate_output(&request, &output)?;
+    assemble_output(request, output, scope_id, server)
+}
+
+fn validate_output(request: &CompileRequest, output: &VerterCompileResult) -> Result<()> {
+    if !output.custom_blocks.is_empty() {
+        return Err(FerriteError::Build(format!(
+            "{}: custom blocks require an explicitly registered integration",
+            request.filename.display()
+        )));
+    }
+    for style in &output.styles {
+        if style.attrs.iter().any(|(name, _)| name == "src") {
+            return Err(FerriteError::Build(format!(
+                "{}: external style blocks require an explicit dependency integration",
+                request.filename.display()
+            )));
+        }
+        if style.lang.as_deref().is_some_and(|lang| lang != "css") {
+            return Err(FerriteError::Build(format!(
+                "{}: style languages other than css require a configured preprocessor",
+                request.filename.display()
+            )));
+        }
+    }
+    let errors = output
+        .errors
+        .iter()
+        .filter(|diagnostic| matches!(diagnostic.severity, CompileDiagnosticSeverity::Error))
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect::<Vec<_>>();
+    if !errors.is_empty() {
+        return Err(FerriteError::Build(format!(
+            "{}: {}",
+            request.filename.display(),
+            errors.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn assemble_output(
+    request: CompileRequest,
+    output: VerterCompileResult,
+    scope_id: String,
+    server: bool,
+) -> Result<CompileResult> {
+    let mut pieces = Vec::new();
+    let mut script = output
+        .script
+        .map(|script| script.code)
+        .unwrap_or_else(|| "const __sfc__ = {};\n".into());
+    strip_default_export(&mut script, &request.filename)?;
+    pieces.push(script);
+    if let Some(template) = output.template {
+        let runtime_imports = template
+            .imports
+            .iter()
+            .map(|name| helper_alias(name))
+            .collect::<Vec<_>>();
+        if !runtime_imports.is_empty() {
+            pieces.insert(
+                0,
+                format!(
+                    "import {{ {} }} from \"vue\";\n",
+                    runtime_imports.join(", ")
+                ),
+            );
+        }
+        let ssr_imports = template
+            .ssr_imports
+            .iter()
+            .map(|name| helper_alias(name))
+            .collect::<Vec<_>>();
+        if !ssr_imports.is_empty() {
+            pieces.insert(
+                0,
+                format!(
+                    "import {{ {} }} from \"vue/server-renderer\";\n",
+                    ssr_imports.join(", ")
+                ),
+            );
+        }
+        let mut template_code = template.code;
+        if server {
+            template_code = template_code.replacen(
+                "function ssrRender(_ctx, _push, _parent, _attrs)",
+                "function ssrRender(_ctx, _push, _parent, _attrs, $props, $setup, $data, $options)",
+                1,
+            );
+        }
+        pieces.push(template_code);
+        pieces.push(if server {
+            "__sfc__.ssrRender = ssrRender;\n".into()
+        } else {
+            "__sfc__.render = render;\n".into()
+        });
+    }
+    if request.development && !server {
+        pieces.push(hmr_code(&scope_id, &request.source));
+    }
+    pieces.push("export default __sfc__;\n".into());
+    let mut css_modules: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    for style in &output.styles {
+        let Some((_, module_name)) = style.attrs.iter().find(|(name, _)| name == "module") else {
+            continue;
+        };
+        let module_name = if module_name.is_empty() {
+            "$style"
+        } else {
+            module_name.as_str()
+        };
+        let exports = extract_module_exports(&style.code).ok_or_else(|| {
+            FerriteError::Build(format!(
+                "{}: native Vue compiler could not map CSS module class exports",
+                request.filename.display()
+            ))
+        })?;
+        let entry = css_modules
+            .entry(module_name.to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        let object = entry.as_object_mut().expect("CSS module object");
+        for (original, generated) in exports {
+            object.insert(original, serde_json::Value::String(generated));
+        }
+    }
+    if !css_modules.is_empty() {
+        pieces.push(format!(
+            "__sfc__.__cssModules = JSON.parse({});\n",
+            serde_json::to_string(&serde_json::to_string(&css_modules)?)?
+        ));
+    }
+    let css = output
+        .styles
+        .into_iter()
+        .enumerate()
+        .map(|(index, style)| crate::compiler_host::CompileCss {
+            id: format!("style-{index}"),
+            code: style.code,
+            map: None,
+            modules: None,
+        })
+        .collect();
+    let diagnostics = output
+        .errors
+        .iter()
+        .filter(|diagnostic| !matches!(diagnostic.severity, CompileDiagnosticSeverity::Error))
+        .map(|diagnostic| crate::compiler_host::CompileDiagnostic {
+            severity: "warning".into(),
+            code: diagnostic.code.clone(),
+            message: diagnostic.message.clone(),
+            filename: request.filename.to_string_lossy().into_owned(),
+            start: None,
+        })
+        .collect();
+    Ok(CompileResult {
+        code: pieces.concat(),
+        map: None,
+        module_type: ModuleType::Js,
+        css,
+        dependencies: Vec::new(),
+        diagnostics,
+        compiler_version: "verter_core-0.0.1-beta.1".into(),
+    })
+}
+
+fn extract_module_exports(css: &str) -> Option<Vec<(String, String)>> {
+    let bytes = css.as_bytes();
+    let mut exports = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'.' {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || bytes[end] == b'_'
+                || bytes[end] == b'-'
+                || bytes[end] >= 0x80)
+        {
+            end += 1;
+        }
+        if end > start {
+            let generated = &css[start..end];
+            let Some(suffix_start) = generated.len().checked_sub(9) else {
+                index = end.max(index + 1);
+                continue;
+            };
+            if generated.len() > 9
+                && generated.as_bytes()[suffix_start] == b'_'
+                && generated[suffix_start + 1..]
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit())
+            {
+                exports.push((generated[..suffix_start].to_string(), generated.to_string()));
+            }
+        }
+        index = end.max(index + 1);
+    }
+    (!exports.is_empty()).then_some(exports)
+}
+
+fn strip_default_export(code: &mut String, filename: &Path) -> Result<()> {
+    const EXPORT: &str = "export default __sfc__";
+    let Some(index) = code.rfind(EXPORT) else {
+        if code.contains("__sfc__") {
+            return Ok(());
+        }
+        return Err(FerriteError::Build(format!(
+            "{}: native Vue compiler result protocol mismatch: missing default export",
+            filename.display()
+        )));
+    };
+    code.truncate(index);
+    Ok(())
+}
+
+fn helper_alias(name: &str) -> String {
+    let exported = name.strip_prefix('_').unwrap_or(name);
+    if exported == name {
+        name.to_string()
+    } else {
+        format!("{exported} as {name}")
+    }
+}
+
+fn hmr_code(id: &str, source: &str) -> String {
+    format!(
+        "__sfc__.__hmrId = {};\n\
+         __sfc__.__ferriteHmrSignature = {};\n\
+         if (import.meta.hot) {{\n\
+           const runtime = globalThis.__VUE_HMR_RUNTIME__;\n\
+           if (!runtime) throw new Error('Vue development runtime does not expose HMR');\n\
+           runtime.createRecord(__sfc__.__hmrId, __sfc__);\n\
+           import.meta.hot.accept(next => {{\n\
+             if (!next) return;\n\
+             if (next.default.__ferriteHmrSignature === __sfc__.__ferriteHmrSignature) runtime.rerender(__sfc__.__hmrId, next.default.render);\n\
+             else runtime.reload(__sfc__.__hmrId, next.default);\n\
+           }});\n\
+         }}\n",
+        serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(&ferrite_core::Hash::of_str(source).0).unwrap_or_else(|_| "\"\"".into())
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler_host::CompileTarget;
+
+    fn compile_source(server: bool) -> CompileResult {
+        compile_vue_core(
+            Path::new("/"),
+            CompileRequest {
+                framework: Framework::Vue,
+                filename: PathBuf::from("/src/App.vue"),
+                source: "<script setup>\nimport { ref } from 'vue';\nconst count = ref(0);\n</script>\n<template><button id=\"counter\" @click=\"count += 1\">count: {{ count }}</button></template>\n<style scoped>button { color: red; }</style>\n".into(),
+                target: if server { CompileTarget::Server } else { CompileTarget::Client },
+                development: false,
+                module: false,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compiles_client_component_without_javascript_runtime() {
+        let result = compile_source(false);
+        assert!(result.code.contains("__sfc__.render = render"));
+        assert!(result.code.contains("export default __sfc__"));
+        assert!(result.code.contains("from \"vue\""));
+        assert!(!result.code.contains("QuickJS") && !result.code.contains("/vue-compiler.mjs"));
+        assert_eq!(result.css.len(), 1);
+        assert!(result.css[0].code.contains("[data-v-"));
+        assert!(!result.code.contains("__cssModules"));
+    }
+
+    #[test]
+    fn compiles_server_component_without_javascript_runtime() {
+        let result = compile_source(true);
+        assert!(result.code.contains(
+            "function ssrRender(_ctx, _push, _parent, _attrs, $props, $setup, $data, $options)"
+        ));
+        assert!(result.code.contains("__sfc__.ssrRender = ssrRender"));
+        assert!(result.code.contains("vue/server-renderer"));
+    }
+
+    #[test]
+    fn helper_aliases_strip_private_prefix() {
+        assert_eq!(
+            helper_alias("_createElementVNode"),
+            "createElementVNode as _createElementVNode"
+        );
+        assert_eq!(helper_alias("render"), "render");
+    }
+
+    #[test]
+    fn strips_only_trailing_default_export() {
+        let mut code = "const __sfc__ = {};\nexport default __sfc__;\n".into();
+        strip_default_export(&mut code, Path::new("App.vue")).unwrap();
+        assert_eq!(code, "const __sfc__ = {};\n");
+    }
+}
