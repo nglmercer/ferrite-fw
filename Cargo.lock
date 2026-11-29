@@ -1174,7 +1174,6 @@ dependencies = [
  "oxc_sourcemap 8.1.2",
  "oxc_span 0.151.0",
  "oxc_syntax 0.151.0",
- "regex",
  "rustix",
  "serde",
  "serde_json",

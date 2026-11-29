@@ -15,7 +15,6 @@ use ferrite_core::{FerriteError, ModuleType, Result};
 use ferrite_npm::Lockfile;
 use oxc_ast_visit::Visit as _;
 use oxc_span::GetSpan as _;
-use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use svelte_syntax::ast::modern::{
@@ -265,45 +264,137 @@ fn prepare_script(
             filename.display()
         )));
     }
-    let declaration =
-        Regex::new(r"(?s)(?:let|const|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[^=;]+)?=\s*$")
-            .unwrap();
-    let calls = find_state_calls(raw)
-        .map_err(|message| FerriteError::Build(format!("{}: {message}", filename.display())))?;
-    let mut state_vars = BTreeSet::new();
-    let mut proxied_states = BTreeSet::new();
-    let mut client = String::with_capacity(raw.len());
-    let mut server = String::with_capacity(raw.len());
-    let mut cursor = 0;
-    for call in calls {
-        if call.depth != 0 {
-            return Err(FerriteError::Build(format!(
-                "{}: `$state` declarations must be top-level component variables in the Rust-native compiler",
-                filename.display()
-            )));
+
+    let stripped = strip_typescript(raw.to_string(), typescript, filename)?;
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed =
+        oxc_parser::Parser::new(&allocator, &stripped, oxc_span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(FerriteError::Build(format!(
+            "{}: component script is not valid JavaScript after TypeScript stripping",
+            filename.display()
+        )));
+    }
+
+    #[derive(Default)]
+    struct StateUseCollector {
+        starts: Vec<usize>,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for StateUseCollector {
+        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            if let oxc_ast::ast::Expression::Identifier(identifier) = &call.callee {
+                if identifier.name == "$state" {
+                    self.starts.push(identifier.span.start as usize);
+                }
+            }
+            oxc_ast_visit::walk::walk_call_expression(self, call);
         }
-        let inner = &raw[call.open + 1..call.close];
-        let proxied_literal =
-            inner.trim_start().starts_with('{') || inner.trim_start().starts_with('[');
-        if let Some(captures) = declaration.captures(&raw[..call.start]) {
-            let name = captures[1].to_string();
-            state_vars.insert(name.clone());
-            if proxied_literal {
-                proxied_states.insert(name);
+    }
+
+    struct AcceptedStateCall {
+        start: usize,
+        open: usize,
+        close: usize,
+        name: String,
+        proxied: bool,
+    }
+
+    let mut accepted = Vec::new();
+    for statement in parsed.program.body.iter() {
+        if let oxc_ast::ast::Statement::VariableDeclaration(declaration) = statement {
+            for declarator in declaration.declarations.iter() {
+                let Some(oxc_ast::ast::Expression::CallExpression(call)) = &declarator.init else {
+                    continue;
+                };
+                let oxc_ast::ast::Expression::Identifier(callee) = &call.callee else {
+                    continue;
+                };
+                if callee.name != "$state" {
+                    continue;
+                }
+                let oxc_ast::ast::BindingPattern::BindingIdentifier(binding) = &declarator.id
+                else {
+                    return Err(FerriteError::Build(format!(
+                        "{}: `$state` declarations must bind a simple top-level variable",
+                        filename.display()
+                    )));
+                };
+                let bytes = stripped.as_bytes();
+                let mut open = callee.span.end as usize;
+                while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
+                    open += 1;
+                }
+                if bytes.get(open) != Some(&b'(') {
+                    return Err(FerriteError::Build(format!(
+                        "{}: malformed `$state` call",
+                        filename.display()
+                    )));
+                }
+                let close = call.span.end as usize - 1;
+                if bytes.get(close) != Some(&b')') {
+                    return Err(FerriteError::Build(format!(
+                        "{}: malformed `$state` call",
+                        filename.display()
+                    )));
+                }
+                let proxied = call.arguments.first().is_some_and(|argument| {
+                    matches!(
+                        argument,
+                        oxc_ast::ast::Argument::ObjectExpression(_)
+                            | oxc_ast::ast::Argument::ArrayExpression(_)
+                    )
+                });
+                accepted.push(AcceptedStateCall {
+                    start: callee.span.start as usize,
+                    open,
+                    close,
+                    name: binding.name.to_string(),
+                    proxied,
+                });
             }
         }
-        client.push_str(&raw[cursor..call.start]);
-        if proxied_literal {
+    }
+
+    let mut collector = StateUseCollector::default();
+    collector.visit_program(&parsed.program);
+    let accepted_starts = accepted
+        .iter()
+        .map(|call| call.start)
+        .collect::<BTreeSet<_>>();
+    if collector
+        .starts
+        .iter()
+        .any(|start| !accepted_starts.contains(start))
+    {
+        return Err(FerriteError::Build(format!(
+            "{}: `$state` declarations must be simple top-level component variables in the Rust-native compiler",
+            filename.display()
+        )));
+    }
+
+    let mut state_vars = BTreeSet::new();
+    let mut proxied_states = BTreeSet::new();
+    let mut client = String::with_capacity(stripped.len());
+    let mut server = String::with_capacity(stripped.len());
+    let mut cursor = 0;
+    for call in accepted {
+        state_vars.insert(call.name.clone());
+        if call.proxied {
+            proxied_states.insert(call.name);
+        }
+        let inner = &stripped[call.open + 1..call.close];
+        client.push_str(&stripped[cursor..call.start]);
+        if call.proxied {
             client.push_str("$.state($.proxy(");
         } else {
             client.push_str("$.state(");
         }
         client.push_str(inner);
-        if proxied_literal {
+        if call.proxied {
             client.push(')');
         }
         client.push(')');
-        server.push_str(&raw[cursor..call.start]);
+        server.push_str(&stripped[cursor..call.start]);
         if inner.trim().is_empty() {
             server.push_str("(void 0)");
         } else {
@@ -313,10 +404,8 @@ fn prepare_script(
         }
         cursor = call.close + 1;
     }
-    client.push_str(&raw[cursor..]);
-    server.push_str(&raw[cursor..]);
-    let client = strip_typescript(client, typescript, filename)?;
-    let server = strip_typescript(server, typescript, filename)?;
+    client.push_str(&stripped[cursor..]);
+    server.push_str(&stripped[cursor..]);
     let (client_imports, client) = hoist_imports(client, filename)?;
     let (server_imports, server) = hoist_imports(server, filename)?;
     let client = rewrite_script_state_references(&client, &state_vars, &proxied_states)
@@ -393,206 +482,6 @@ fn strip_typescript(code: String, typescript: bool, filename: &Path) -> Result<S
     let mut request = TransformRequest::new(id, code, ModuleType::Ts);
     request.typescript_only_remove_type_imports = true;
     Ok(compiler.transform(request)?.code)
-}
-
-#[derive(Debug)]
-struct StateCall {
-    start: usize,
-    open: usize,
-    close: usize,
-    depth: usize,
-}
-
-fn find_state_calls(source: &str) -> std::result::Result<Vec<StateCall>, String> {
-    let bytes = source.as_bytes();
-    let mut result = Vec::new();
-    let mut index = 0;
-    let mut quote = None;
-    let mut depth = 0usize;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(active) = quote {
-            if byte == b'\\' {
-                index += 2;
-                continue;
-            }
-            if byte == active {
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
-        if matches!(byte, b'\'' | b'"' | b'`') {
-            quote = Some(byte);
-            index += 1;
-            continue;
-        }
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            index += 2;
-            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
-                index += 1;
-            }
-            index += 2;
-            continue;
-        }
-        if byte == b'/' {
-            if let Some(end) = regex_literal_end(source, index) {
-                index = end + 1;
-                continue;
-            }
-        }
-        if byte == b'{' {
-            depth += 1;
-            index += 1;
-            continue;
-        }
-        if byte == b'}' {
-            depth = depth.saturating_sub(1);
-            index += 1;
-            continue;
-        }
-        if bytes[index..].starts_with(b"$state") {
-            let before = index.checked_sub(1).and_then(|at| bytes.get(at)).copied();
-            let after = bytes.get(index + 6).copied();
-            let identifier = |byte: Option<u8>| {
-                byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
-            };
-            if !identifier(before) && !identifier(after) {
-                let mut open = index + 6;
-                while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
-                    open += 1;
-                }
-                if bytes.get(open) == Some(&b'(') {
-                    let close = find_matching_paren(source, open)?;
-                    result.push(StateCall {
-                        start: index,
-                        open,
-                        close,
-                        depth,
-                    });
-                    index = close + 1;
-                    continue;
-                }
-            }
-        }
-        index += 1;
-    }
-    Ok(result)
-}
-
-fn regex_literal_end(source: &str, start: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    if bytes.get(start) != Some(&b'/') {
-        return None;
-    }
-    let mut previous = start;
-    while previous > 0 && bytes[previous - 1].is_ascii_whitespace() {
-        previous -= 1;
-    }
-    if previous > 0 {
-        let byte = bytes[previous - 1];
-        if byte.is_ascii_alphanumeric()
-            || matches!(byte, b'_' | b'$' | b')' | b']' | b'}' | b'\'' | b'"' | b'`')
-        {
-            let mut word_start = previous;
-            while word_start > 0 {
-                let byte = bytes[word_start - 1];
-                if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') {
-                    word_start -= 1;
-                } else {
-                    break;
-                }
-            }
-            let word = &source[word_start..previous];
-            if !matches!(
-                word,
-                "return" | "typeof" | "instanceof" | "in" | "of" | "new" | "delete" | "void"
-            ) {
-                return None;
-            }
-        }
-    }
-    let mut index = start + 1;
-    let mut in_class = false;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index += 2,
-            b'[' => {
-                in_class = true;
-                index += 1;
-            }
-            b']' => {
-                in_class = false;
-                index += 1;
-            }
-            b'/' if !in_class => return Some(index),
-            b'\n' => return None,
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-fn find_matching_paren(source: &str, open: usize) -> std::result::Result<usize, String> {
-    let bytes = source.as_bytes();
-    let mut depth = 0usize;
-    let mut index = open;
-    let mut quote = None;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(active) = quote {
-            if byte == b'\\' {
-                index += 2;
-                continue;
-            }
-            if byte == active {
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
-        if matches!(byte, b'\'' | b'"' | b'`') {
-            quote = Some(byte);
-            index += 1;
-            continue;
-        }
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            index += 2;
-            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
-                index += 1;
-            }
-            index += 2;
-            continue;
-        }
-        if byte == b'/' {
-            if let Some(end) = regex_literal_end(source, index) {
-                index = end + 1;
-                continue;
-            }
-        }
-        if byte == b'(' {
-            depth += 1;
-        } else if byte == b')' {
-            depth -= 1;
-            if depth == 0 {
-                return Ok(index);
-            }
-        }
-        index += 1;
-    }
-    Err("unclosed `$state` call".into())
 }
 
 struct ClientCodegen<'a> {
@@ -2058,6 +1947,18 @@ let count: number = $state(0);
             "{}",
             result.code
         );
+    }
+
+    #[test]
+    fn regex_after_comment_ending_in_quote_compiles() {
+        let source = "<script>// comentario '
+let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(result.code.contains("$.state(/[(]/)"), "{}", result.code);
     }
 
     #[test]
