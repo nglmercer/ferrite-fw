@@ -759,7 +759,13 @@ impl<'a> ClientCodegen<'a> {
                     self.operations.push_str(&format!(
                         "\t$.template_effect(() => $.set_selected({variable}, {expression}));\n"
                     ));
-                } else if let Some(property) = boolean_attribute_property(&name) {
+                } else if name.starts_with("xlink:") {
+                    self.operations.push_str(&format!(
+                        "\t$.template_effect(() => $.set_xlink_attribute({variable}, {name:?}, {expression}));\n"
+                    ));
+                } else if let Some(property) =
+                    boolean_attribute_property(&name.to_ascii_lowercase())
+                {
                     self.operations.push_str(&format!(
                         "\t$.template_effect(() => {{ {variable}.{property} = {expression}; }});\n"
                     ));
@@ -919,7 +925,15 @@ fn boolean_attribute_property(name: &str) -> Option<&'static str> {
 }
 
 fn is_boolean_attribute(name: &str) -> bool {
-    boolean_attribute_property(name).is_some()
+    boolean_attribute_property(&name.to_ascii_lowercase()).is_some()
+}
+
+fn dynamic_attribute_output_name(name: &str) -> String {
+    if is_boolean_attribute(name) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
 }
 
 fn attribute_is_dynamic(value: &AttributeValueKind) -> bool {
@@ -1696,7 +1710,7 @@ fn render_ssr_element(
                         } else {
                             output.push_str(&format!(
                                 "${{$.attr('{}', {}{})}}",
-                                named.name,
+                                dynamic_attribute_output_name(&named.name),
                                 expression,
                                 if is_boolean_attribute(&named.name) {
                                     ", true"
@@ -1743,7 +1757,7 @@ fn render_ssr_element(
                     } else {
                         output.push_str(&format!(
                             "${{$.attr('{}', {}{})}}",
-                            named.name,
+                            dynamic_attribute_output_name(&named.name),
                             expression_source(source, &tag.expression),
                             if is_boolean_attribute(&named.name) {
                                 ", true"
@@ -2694,5 +2708,49 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
                 "{error}"
             );
         }
+    }
+    #[test]
+    fn dynamic_xlink_and_boolean_case_are_normalized() {
+        let xlink = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let icon = $state('#a');</script><svg><use xlink:href={icon}/></svg>",
+            ),
+        )
+        .unwrap();
+        assert!(
+            xlink.code.contains("$.set_xlink_attribute"),
+            "{}",
+            xlink.code
+        );
+        let uppercase = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let off = $state(false);</script><button DISABLED={off}>x</button>",
+            ),
+        )
+        .unwrap();
+        assert!(
+            uppercase.code.contains(".disabled = $.get(off)"),
+            "{}",
+            uppercase.code
+        );
+        let uppercase_server = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Server,
+                "<script>let off = $state(false);</script><button DISABLED={off}>x</button>",
+            ),
+        )
+        .unwrap();
+        assert!(
+            uppercase_server
+                .code
+                .contains("$.attr('disabled', off, true)"),
+            "{}",
+            uppercase_server.code
+        );
     }
 }
