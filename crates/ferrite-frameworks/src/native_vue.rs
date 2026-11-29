@@ -166,6 +166,7 @@ fn assemble_output(
         .map(|script| script.code)
         .unwrap_or_else(|| "const __sfc__ = {};\n".into());
     strip_default_export(&mut script, &request.filename)?;
+    terminate_script(&mut script);
     let signature_script = script.clone();
     pieces.push(script);
     if let Some(template) = output.template {
@@ -322,6 +323,16 @@ fn extract_module_exports(css: &str) -> Option<Vec<(String, String)>> {
     (!exports.is_empty()).then_some(exports)
 }
 
+fn terminate_script(script: &mut String) {
+    if script
+        .chars()
+        .last()
+        .is_some_and(|char| !char.is_whitespace())
+    {
+        script.push('\n');
+    }
+}
+
 fn strip_default_export(code: &mut String, filename: &Path) -> Result<()> {
     const EXPORT: &str = "export default __sfc__";
     let Some(index) = code.rfind(EXPORT) else {
@@ -449,6 +460,13 @@ mod tests {
             "createElementVNode as _createElementVNode"
         );
         assert_eq!(helper_alias("render"), "render");
+    }
+
+    #[test]
+    fn script_termination_preserves_asi_before_template_output() {
+        let mut script = "export const answer = 42".to_string();
+        terminate_script(&mut script);
+        assert_eq!(script, "export const answer = 42\n");
     }
 
     #[test]
