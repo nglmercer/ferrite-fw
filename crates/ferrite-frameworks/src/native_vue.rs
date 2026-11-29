@@ -198,19 +198,25 @@ fn assemble_output(
                 ),
             );
         }
-        let mut template_code = template.code;
+        let base_name = if server { "ssrRender" } else { "render" };
+        let generated_name = generated_function_name(&signature_script, base_name);
+        let mut template_code = template.code.replacen(
+            &format!("function {base_name}("),
+            &format!("function {generated_name}("),
+            1,
+        );
         if server {
             template_code = template_code.replacen(
-                "function ssrRender(_ctx, _push, _parent, _attrs)",
-                "function ssrRender(_ctx, _push, _parent, _attrs, $props, $setup, $data, $options)",
+                &format!("function {generated_name}(_ctx, _push, _parent, _attrs)"),
+                &format!("function {generated_name}(_ctx, _push, _parent, _attrs, $props, $setup, $data, $options)"),
                 1,
             );
         }
         pieces.push(template_code);
         pieces.push(if server {
-            "__sfc__.ssrRender = ssrRender;\n".into()
+            format!("__sfc__.ssrRender = {generated_name};\n")
         } else {
-            "__sfc__.render = render;\n".into()
+            format!("__sfc__.render = {generated_name};\n")
         });
     }
     let has_scoped_styles = output.styles.iter().any(|style| style.scoped);
@@ -321,6 +327,37 @@ fn extract_module_exports(css: &str) -> Option<Vec<(String, String)>> {
         index = end.max(index + 1);
     }
     (!exports.is_empty()).then_some(exports)
+}
+
+fn generated_function_name(script: &str, base: &str) -> String {
+    if !contains_identifier(script, base) {
+        return base.to_string();
+    }
+    for index in 0.. {
+        let candidate = if index == 0 {
+            format!("_sfc_{base}")
+        } else {
+            format!("_sfc_{base}_{index}")
+        };
+        if !contains_identifier(script, &candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn contains_identifier(source: &str, identifier: &str) -> bool {
+    let bytes = source.as_bytes();
+    let needle = identifier.as_bytes();
+    let is_part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
+    bytes
+        .windows(needle.len())
+        .enumerate()
+        .any(|(index, window)| {
+            window == needle
+                && (index == 0 || !is_part(bytes[index - 1]))
+                && (index + needle.len() == bytes.len() || !is_part(bytes[index + needle.len()]))
+        })
 }
 
 fn terminate_script(script: &mut String) {
@@ -460,6 +497,25 @@ mod tests {
             "createElementVNode as _createElementVNode"
         );
         assert_eq!(helper_alias("render"), "render");
+    }
+
+    #[test]
+    fn generated_render_names_avoid_script_identifier_collisions() {
+        assert_eq!(
+            generated_function_name("export const x = 1;", "render"),
+            "render"
+        );
+        assert_eq!(
+            generated_function_name("export function render() {}", "render"),
+            "_sfc_render"
+        );
+        assert_eq!(
+            generated_function_name(
+                "export function render() {}\nconst _sfc_render = 1;",
+                "render"
+            ),
+            "_sfc_render_1"
+        );
     }
 
     #[test]
