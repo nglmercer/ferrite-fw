@@ -483,7 +483,9 @@ fn regex_literal_end(source: &str, start: usize) -> Option<usize> {
     }
     if previous > 0 {
         let byte = bytes[previous - 1];
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b')' | b']' | b'}') {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'$' | b')' | b']' | b'}' | b'\'' | b'"' | b'`')
+        {
             let mut word_start = previous;
             while word_start > 0 {
                 let byte = bytes[word_start - 1];
@@ -1962,6 +1964,21 @@ let count: number = $state(0);
         .unwrap();
         assert!(
             result.code.contains("new ($.get(Model))()"),
+            "{}",
+            result.code
+        );
+    }
+
+    #[test]
+    fn division_after_string_literals_is_not_scanned_as_regex() {
+        let source = "<script>let half = $state(\"8\" / 2); // mitad</script><p>{half}</p>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("$.state(\"8\" / 2)"),
             "{}",
             result.code
         );
