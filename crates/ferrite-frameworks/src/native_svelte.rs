@@ -484,10 +484,15 @@ fn regex_literal_end(source: &str, start: usize) -> Option<usize> {
     if previous > 0 {
         let byte = bytes[previous - 1];
         if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b')' | b']' | b'}') {
-            let word_start = source[..previous]
-                .rfind(|char: char| !(char.is_ascii_alphanumeric() || char == '_' || char == '$'))
-                .map(|at| at + 1)
-                .unwrap_or(0);
+            let mut word_start = previous;
+            while word_start > 0 {
+                let byte = bytes[word_start - 1];
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') {
+                    word_start -= 1;
+                } else {
+                    break;
+                }
+            }
             let word = &source[word_start..previous];
             if !matches!(
                 word,
@@ -1960,6 +1965,17 @@ let count: number = $state(0);
             "{}",
             result.code
         );
+    }
+
+    #[test]
+    fn unicode_identifiers_before_division_do_not_panic_scanner() {
+        let source = "<script>let half = $state(caféTotal / 2);</script><p>{half}</p>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(result.code.contains("caféTotal / 2"), "{}", result.code);
     }
 
     #[test]
