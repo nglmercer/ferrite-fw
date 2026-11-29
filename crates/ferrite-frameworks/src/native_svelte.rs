@@ -575,7 +575,7 @@ impl<'a> ClientCodegen<'a> {
                             let expression = expression_source(self.source, &tag.expression);
                             let rewritten = rewrite_state_expression(&expression, self.state_vars)?;
                             self.operations.push_str(&format!(
-                                "\t{variable}.addEventListener({event:?}, {rewritten});\n"
+                                "\t{variable}.addEventListener({event:?}, function (...$$args) {{ ({rewritten})?.apply(this, $$args); }});\n"
                             ));
                         }
                     }
@@ -590,7 +590,7 @@ impl<'a> ClientCodegen<'a> {
                         let rewritten = rewrite_state_expression(expression, self.state_vars)?;
                         let event = &*directive.name;
                         self.operations.push_str(&format!(
-                            "\t{variable}.addEventListener({event:?}, {rewritten});\n"
+                            "\t{variable}.addEventListener({event:?}, function (...$$args) {{ ({rewritten})?.apply(this, $$args); }});\n"
                         ));
                     }
                     _ => {}
@@ -1543,7 +1543,7 @@ let count: number = $state(0);
         assert!(
             result
                 .code
-                .contains("addEventListener(\"click\", () => $.set(count, $.get(count) + (1)))"),
+                .contains("addEventListener(\"click\", function (...$$args) { (() => $.set(count, $.get(count) + (1)))?.apply(this, $$args); })"),
             "{}",
             result.code
         );
@@ -1606,6 +1606,24 @@ let count: number = $state(0);
         .unwrap_err()
         .to_string();
         assert!(error.contains("complex CSS selector"), "{error}");
+    }
+
+    #[test]
+    fn event_handler_expressions_are_evaluated_when_events_fire() {
+        let source =
+            "<script>let handler = $state(null);</script><button onclick={handler?.a}>x</button>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result
+                .code
+                .contains("function (...$$args) { ($.get(handler)?.a)?.apply(this, $$args); }"),
+            "{}",
+            result.code
+        );
     }
 
     #[test]
@@ -1720,7 +1738,7 @@ let count: number = $state(0);
         assert!(
             result
                 .code
-                .contains("addEventListener(\"click\", () => $.set(count"),
+                .contains("addEventListener(\"click\", function (...$$args) { (() => $.set(count"),
             "{}",
             result.code
         );
