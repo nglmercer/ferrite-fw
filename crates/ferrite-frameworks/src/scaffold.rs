@@ -492,6 +492,9 @@ pub fn svelte_ssr_files(
 pub struct CreationTarget {
     pub path: PathBuf,
     name: std::ffi::OsString,
+    parent_path: PathBuf,
+    canonical_parent: PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     parent: std::fs::File,
 }
 impl CreationTarget {
@@ -516,13 +519,25 @@ impl CreationTarget {
         let parent_path = absolute
             .parent()
             .ok_or_else(|| FerriteError::Config("app directory needs a parent".into()))?;
-        let mut current = PathBuf::new();
-        for part in parent_path.components() {
-            current.push(part.as_os_str());
-            if std::fs::symlink_metadata(&current)?
-                .file_type()
-                .is_symlink()
-            {
+        for current in parent_path
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let metadata = std::fs::symlink_metadata(current)?;
+            let reparse_or_symlink = metadata.file_type().is_symlink() || {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    metadata.file_attributes() & 0x400 != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if reparse_or_symlink {
                 return Err(FerriteError::Config(format!(
                     "refusing symlink ancestor `{}`",
                     current.display()
@@ -551,11 +566,14 @@ impl CreationTarget {
             }
             std::fs::File::from(fd)
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let parent = std::fs::File::open(parent_path)?;
+        let parent_path = parent_path.to_path_buf();
+        let canonical_parent = std::fs::canonicalize(&parent_path)?;
         Ok(Self {
             path: absolute,
             name,
+            parent_path,
+            canonical_parent,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             parent,
         })
     }
@@ -572,6 +590,12 @@ impl CreationTarget {
                 return Err(FerriteError::Config("app parent directory changed during generation; retry with a stable destination".into()));
             }
         }
+        #[cfg(windows)]
+        {
+            if std::fs::canonicalize(&self.parent_path)? != self.canonical_parent {
+                return Err(FerriteError::Config("app parent directory changed during generation; retry with a stable destination".into()));
+            }
+        }
         Ok(())
     }
     pub fn stage(&self) -> Result<tempfile::TempDir> {
@@ -582,11 +606,45 @@ impl CreationTarget {
             PathBuf::from(format!("/proc/self/fd/{}", self.parent.as_raw_fd()))
         };
         #[cfg(not(target_os = "linux"))]
-        let parent = self.path.parent().unwrap().to_path_buf();
+        let parent = self.parent_path.clone();
         Ok(tempfile::Builder::new()
             .prefix(".ferrite-create-")
             .tempdir_in(parent)?)
     }
+
+    #[cfg(target_os = "windows")]
+    fn retarget_staged_absolute_links(&self, stage: &tempfile::TempDir) -> Result<()> {
+        let stage_root = stage.path().canonicalize()?;
+        let final_root = self.canonical_parent.join(Path::new(&self.name));
+        let mut pending = vec![stage.path().to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                let metadata = std::fs::symlink_metadata(&path)?;
+                if metadata.file_type().is_symlink() {
+                    let target = std::fs::read_link(&path)?;
+                    if !target.is_absolute() {
+                        continue;
+                    }
+                    let canonical_target = target.canonicalize()?;
+                    if let Ok(relative) = canonical_target.strip_prefix(&stage_root) {
+                        let retargeted = final_root.join(relative);
+                        std::fs::remove_dir(&path)?;
+                        junction::create(&retargeted, &path).map_err(|error| {
+                            FerriteError::Other(format!(
+                                "cannot retarget Windows project junction `{}`: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    }
+                } else if metadata.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn publish(&self, stage: &tempfile::TempDir) -> Result<()> {
         self.verify_parent()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -606,7 +664,31 @@ impl CreationTarget {
             })?;
             Ok(())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            self.retarget_staged_absolute_links(stage)?;
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+            let wide = |path: &Path| {
+                path.as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<u16>>()
+            };
+            let source_path = stage.path().canonicalize()?;
+            let destination_path = self.canonical_parent.join(Path::new(&self.name));
+            let source = wide(&source_path);
+            let destination = wide(&destination_path);
+            if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+                return Err(FerriteError::Other(format!(
+                    "cannot publish `{}` without overwriting: {}",
+                    self.path.display(),
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = stage;
             Err(FerriteError::Config(
@@ -740,7 +822,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn publication_is_atomic_and_never_overwrites_a_raced_destination() {
         let root = tempfile::tempdir().unwrap();

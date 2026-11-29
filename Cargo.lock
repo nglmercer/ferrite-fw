@@ -1124,6 +1124,7 @@ dependencies = [
  "ferrite-runtime",
  "ferrite-transform",
  "flate2",
+ "junction",
  "oxc_allocator 0.117.0",
  "oxc_sourcemap 8.1.2",
  "rustix",
@@ -1134,6 +1135,7 @@ dependencies = [
  "url",
  "verter_core",
  "verter_span",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1185,6 +1187,7 @@ dependencies = [
  "flate2",
  "futures",
  "globset",
+ "junction",
  "node-semver",
  "reqwest",
  "serde",
@@ -2116,6 +2119,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6520172708e1b08b95f31bbf76cec064db4203a615cf2fb4e1128d6dd142b033"
 dependencies = [
  "escape-simd",
+]
+
+[[package]]
+name = "junction"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "642883fdc81cf2da15ee8183fa1d2c7da452414dd41541a0f3e1428069345447"
+dependencies = [
+ "scopeguard",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

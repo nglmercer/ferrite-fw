@@ -72,15 +72,19 @@ def run_smoke(binary: Path, deep: bool = False) -> str:
             raise RuntimeError(f"release smoke did not print a Ferrite version: {result.stdout!r}")
         version = output[0].removeprefix("ferrite ").strip()
         if deep:
+            result = run_binary(
+                binary,
+                ["create", "app", "--language", "ts", "--no-install"],
+                temp_path,
+                env,
+                timeout=60,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    "release create smoke failed\n"
+                    f"stdout: {result.stdout}\nstderr: {result.stderr}"
+                )
             app = temp_path / "app"
-            (app / "src").mkdir(parents=True)
-            (app / "ferrite.toml").write_text('[build]\nentries = ["index.html"]\n')
-            (app / "index.html").write_text(
-                '<!doctype html><html><body><script type="module" src="/src/main.ts"></script></body></html>\n'
-            )
-            (app / "src" / "main.ts").write_text(
-                'const smoke: number = 1; console.log(smoke);\n'
-            )
             result = run_binary(binary, ["build"], app, env, timeout=60)
             if result.returncode != 0 or not (app / "dist" / "index.html").is_file():
                 raise RuntimeError(f"release build smoke failed: {result.stderr.strip()}")

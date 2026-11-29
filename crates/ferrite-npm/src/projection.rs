@@ -164,9 +164,41 @@ pub fn validate_editor_destination(project_root: &Path) -> Result<()> {
     )?;
     Ok(())
 }
+pub(crate) fn link_targets_equivalent(
+    actual: &Path,
+    expected: &Path,
+    relative_base: &Path,
+) -> bool {
+    let actual_absolute = if actual.is_absolute() {
+        actual.to_path_buf()
+    } else {
+        relative_base.join(actual)
+    };
+    if actual_absolute == expected {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(actual_absolute),
+        std::fs::canonicalize(expected),
+    ) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => false,
+    }
+}
+
 fn validate_editor_link(destination: &Path, target: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(destination) {
-        Ok(metadata) if metadata.file_type().is_symlink() && std::fs::read_link(destination)? == target => Ok(true),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let actual = std::fs::read_link(destination)?;
+            if actual == target {
+                return Ok(true);
+            }
+            let base = destination.parent().unwrap_or_else(|| Path::new("."));
+            if link_targets_equivalent(&actual, &base.join(target), base) {
+                return Ok(true);
+            }
+            Err(FerriteError::Npm(format!("unmanaged editor node_modules at {}; Ferrite will not replace it; move it aside before projecting the locked graph", destination.display())))
+        }
         Ok(_) => Err(FerriteError::Npm(format!("unmanaged editor node_modules at {}; Ferrite will not replace it; move it aside before projecting the locked graph", destination.display()))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
@@ -242,8 +274,12 @@ pub(crate) fn validate_existing(destination: &Path, store: &Path) -> Result<()> 
         }
         let path = destination.join(name);
         let actual = std::fs::read_link(&path)?;
-        let relative = relative_target(path.parent().unwrap(), &store.join(target))?;
-        if actual != store.join(target) && actual != relative {
+        let absolute = store.join(target);
+        let relative = relative_target(path.parent().unwrap(), &absolute)?;
+        if actual != absolute
+            && actual != relative
+            && !link_targets_equivalent(&actual, &absolute, path.parent().unwrap())
+        {
             return Err(FerriteError::Npm(format!(
                 "modified compiler link {}; refusing to overwrite",
                 path.display()
@@ -284,12 +320,23 @@ pub(crate) fn link_directory(target: &Path, link: &Path) -> Result<()> {
 }
 #[cfg(windows)]
 pub(crate) fn link_directory(target: &Path, link: &Path) -> Result<()> {
-    std::os::windows::fs::symlink_dir(target, link).map_err(|error| {
-        FerriteError::Npm(format!(
-            "compiler projection needs directory symlinks (enable Windows Developer Mode): {error}"
-        ))
-    })?;
-    Ok(())
+    match std::os::windows::fs::symlink_dir(target, link) {
+        Ok(()) => Ok(()),
+        Err(symlink_error) => {
+            let absolute = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                link.parent()
+                    .ok_or_else(|| FerriteError::Npm("projection link needs a parent".into()))?
+                    .join(target)
+            };
+            junction::create(&absolute, link).map_err(|junction_error| {
+                FerriteError::Npm(format!(
+                    "compiler projection needs directory links; symlink failed: {symlink_error}; junction fallback failed: {junction_error}"
+                ))
+            })
+        }
+    }
 }
 
 fn validate_local_anchor(

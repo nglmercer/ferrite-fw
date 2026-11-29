@@ -567,10 +567,18 @@ fn install_anchor(store: &Path, root: &Path, package: &crate::LockedPackage) -> 
     }
     let relative = crate::projection::relative_target(parent, &source)?;
     match std::fs::symlink_metadata(&destination) {
-        Ok(meta)
-            if meta.file_type().is_symlink() && std::fs::read_link(&destination)? == relative =>
-        {
-            Ok(())
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let actual = std::fs::read_link(&destination)?;
+            if actual == relative
+                || crate::projection::link_targets_equivalent(&actual, &source, parent)
+            {
+                Ok(())
+            } else {
+                Err(error(format!(
+                    "unmanaged local store anchor {}",
+                    destination.display()
+                )))
+            }
         }
         Ok(_) => Err(error(format!(
             "unmanaged local store anchor {}",

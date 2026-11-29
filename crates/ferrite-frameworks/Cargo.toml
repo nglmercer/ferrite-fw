@@ -29,5 +29,9 @@ verter_oxc_allocator = { package = "oxc_allocator", version = "=0.117.0" }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "=1.1.5", features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+junction = { version = "=1.4.1", default-features = false }
+
 [features]
 rquickjs = ["ferrite-runtime/rquickjs"]
