@@ -1900,6 +1900,21 @@ async fn generated_svelte_native_dev_browser(kind: ferrite_e2e::BrowserKind) {
                 page.console_messages()
             )
         });
+        let original = generated["src/App.svelte"].clone();
+        let changed = original.replace("Hello Ferrite + Svelte", "Hello updated Svelte");
+        std::fs::write(project.root.join("src/App.svelte"), &changed).unwrap();
+        page.wait_for_function(
+            "document.querySelector('h1')?.textContent === 'Hello updated Svelte' && document.querySelector('#counter')?.textContent === 'count: 0'",
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "{language}/{kind:?}: HMR/reload did not apply native Svelte edit: {error}; {:?}; {:?}",
+                page.page_errors(),
+                page.console_messages()
+            )
+        });
         assert!(page.page_errors().is_empty(), "{:?}", page.page_errors());
         assert!(
             page.console_messages()
