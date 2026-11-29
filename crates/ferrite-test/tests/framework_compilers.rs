@@ -1811,6 +1811,10 @@ async fn generated_svelte_native_dev_browser(kind: ferrite_e2e::BrowserKind) {
         let component = generated.get_mut("src/App.svelte").unwrap();
         *component = component.replace("onclick={() => count += 1}", "onclick={increment}");
         *component = component.replace(
+            "onclick={increment}",
+            "onclick={increment} data-count={count}",
+        );
+        *component = component.replace(
             "</script>",
             "function increment() { count += 1 }
 function readCount() { return count * 2 }
@@ -1909,6 +1913,14 @@ function readCount() { return count * 2 }
                 page.console_messages()
             )
         });
+        assert_eq!(
+            page.evaluate::<String>(
+                "document.querySelector('#counter').getAttribute('data-count')"
+            )
+            .await
+            .unwrap(),
+            "1"
+        );
         let original = generated["src/App.svelte"].clone();
         let changed = original.replace("Hello Ferrite + Svelte", "Hello updated Svelte");
         std::fs::write(project.root.join("src/App.svelte"), &changed).unwrap();

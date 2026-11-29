@@ -580,6 +580,7 @@ impl<'a> ClientCodegen<'a> {
         html.push('<');
         html.push_str(&element.name);
         let mut class_value = None;
+        let mut dynamic_attributes = Vec::new();
         for attribute in element.attributes.iter() {
             match attribute {
                 Attribute::Attribute(named) => {
@@ -592,19 +593,43 @@ impl<'a> ClientCodegen<'a> {
                             html.push_str(&named.name);
                         }
                         AttributeValueKind::Values(values) => {
-                            let mut value = String::new();
-                            for part in values.iter() {
-                                match part {
-                                    AttributeValue::Text(text) => value.push_str(&text.raw),
-                                    AttributeValue::ExpressionTag(_) => return Err("dynamic attributes are not yet supported".into()),
+                            if values.iter().any(|part| matches!(part, AttributeValue::ExpressionTag(_))) {
+                                if &*named.name == "class" || &*named.name == "style" {
+                                    return Err("dynamic class and style attributes are not yet supported".into());
                                 }
+                                let expression = attribute_values_expression(
+                                    values,
+                                    self.state_vars,
+                                    self.proxied_states,
+                                    self.source,
+                                    true,
+                                )?;
+                                dynamic_attributes.push((named.name.to_string(), expression));
+                            } else {
+                                let mut value = String::new();
+                                for part in values.iter() {
+                                    match part {
+                                        AttributeValue::Text(text) => value.push_str(&text.raw),
+                                        AttributeValue::ExpressionTag(_) => unreachable!(),
+                                    }
+                                }
+                                if &*named.name == "class" {
+                                    class_value = Some(value.clone());
+                                }
+                                html.push_str(&format!(" {}=\"{}\"", named.name, escape_attr(&value)));
                             }
-                            if &*named.name == "class" {
-                                class_value = Some(value.clone());
-                            }
-                            html.push_str(&format!(" {}=\"{}\"", named.name, escape_attr(&value)));
                         }
-                        AttributeValueKind::ExpressionTag(_) => return Err("dynamic attributes are not yet supported".into()),
+                        AttributeValueKind::ExpressionTag(tag) => {
+                            if &*named.name == "class" || &*named.name == "style" {
+                                return Err("dynamic class and style attributes are not yet supported".into());
+                            }
+                            let expression = rewrite_state_expression(
+                                expression_source(self.source, &tag.expression),
+                                self.state_vars,
+                                self.proxied_states,
+                            )?;
+                            dynamic_attributes.push((named.name.to_string(), expression));
+                        }
                         AttributeValueKind::Boolean(false) => {}
                     }
                 }
@@ -696,6 +721,11 @@ impl<'a> ClientCodegen<'a> {
             html.push('>');
         }
         if let Some(variable) = &variable {
+            for (name, expression) in dynamic_attributes {
+                self.operations.push_str(&format!(
+                    "\t$.template_effect(() => $.set_attribute({variable}, {name:?}, {expression}));\n"
+                ));
+            }
             for attribute in element.attributes.iter() {
                 match attribute {
                     Attribute::Attribute(named)
@@ -794,9 +824,44 @@ fn access(parent: &str, index: usize, root: bool) -> String {
     }
 }
 
+fn attribute_is_dynamic(value: &AttributeValueKind) -> bool {
+    match value {
+        AttributeValueKind::ExpressionTag(_) => true,
+        AttributeValueKind::Values(values) => values
+            .iter()
+            .any(|part| matches!(part, AttributeValue::ExpressionTag(_))),
+        AttributeValueKind::Boolean(_) => false,
+    }
+}
+
+fn attribute_values_expression(
+    values: &[AttributeValue],
+    state_vars: &BTreeSet<String>,
+    proxied_states: &BTreeSet<String>,
+    source: &str,
+    client: bool,
+) -> std::result::Result<String, String> {
+    let mut output = String::from("`");
+    for part in values {
+        match part {
+            AttributeValue::Text(text) => output.push_str(&escape_template(&text.raw)),
+            AttributeValue::ExpressionTag(tag) => {
+                let mut expression = expression_source(source, &tag.expression).to_string();
+                if client {
+                    expression = rewrite_state_expression(&expression, state_vars, proxied_states)?;
+                }
+                output.push_str(&format!("${{({expression})}}"));
+            }
+        }
+    }
+    output.push('`');
+    Ok(output)
+}
+
 fn element_needs_dynamic(element: &RegularElement) -> bool {
     element.attributes.iter().any(|attribute| {
         matches!(attribute, Attribute::Attribute(named) if named.name.starts_with("on"))
+            || matches!(attribute, Attribute::Attribute(named) if attribute_is_dynamic(&named.value))
             || matches!(attribute, Attribute::OnDirective(_))
     }) || element_needs_dynamic_children(element)
 }
@@ -1500,26 +1565,52 @@ fn render_ssr_element(
                     output.push_str(&named.name);
                 }
                 AttributeValueKind::Values(values) => {
-                    let mut value = String::new();
-                    for part in values.iter() {
-                        match part {
-                            AttributeValue::Text(text) => value.push_str(&text.raw),
-                            AttributeValue::ExpressionTag(_) => {
-                                return Err("dynamic attributes are not yet supported".into())
+                    if values
+                        .iter()
+                        .any(|part| matches!(part, AttributeValue::ExpressionTag(_)))
+                    {
+                        if &*named.name == "class" || &*named.name == "style" {
+                            return Err(
+                                "dynamic class and style attributes are not yet supported".into()
+                            );
+                        }
+                        let expression = attribute_values_expression(
+                            values,
+                            _state_vars,
+                            &BTreeSet::new(),
+                            source,
+                            false,
+                        )?;
+                        output.push_str(&format!("${{$.attr('{}', {})}}", named.name, expression));
+                    } else {
+                        let mut value = String::new();
+                        for part in values.iter() {
+                            match part {
+                                AttributeValue::Text(text) => value.push_str(&text.raw),
+                                AttributeValue::ExpressionTag(_) => unreachable!(),
                             }
                         }
+                        if &*named.name == "class" {
+                            class_value = Some(value.clone());
+                        }
+                        output.push_str(&format!(
+                            " {}=\"{}\"",
+                            named.name,
+                            escape_template(&escape_attr(&value))
+                        ));
                     }
-                    if &*named.name == "class" {
-                        class_value = Some(value.clone());
+                }
+                AttributeValueKind::ExpressionTag(tag) => {
+                    if &*named.name == "class" || &*named.name == "style" {
+                        return Err(
+                            "dynamic class and style attributes are not yet supported".into()
+                        );
                     }
                     output.push_str(&format!(
-                        " {}=\"{}\"",
+                        "${{$.attr('{}', {})}}",
                         named.name,
-                        escape_template(&escape_attr(&value))
+                        expression_source(source, &tag.expression)
                     ));
-                }
-                AttributeValueKind::ExpressionTag(_) => {
-                    return Err("dynamic attributes are not yet supported".into())
                 }
                 AttributeValueKind::Boolean(false) => {}
             }
@@ -1928,6 +2019,50 @@ let count: number = $state(0);
         )
         .unwrap();
         assert!(result.code.contains("caféTotal / 2"), "{}", result.code);
+    }
+
+    #[test]
+    fn dynamic_attributes_compile_for_client_and_ssr() {
+        let source = "<script>let id = $state('a');</script><button id={id} data-label=\"value {id}\">x</button>";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            client
+                .code
+                .contains("$.set_attribute(el_1, \"id\", $.get(id))"),
+            "{}",
+            client.code
+        );
+        assert!(
+            client.code.contains("`value ${($.get(id))}`"),
+            "{}",
+            client.code
+        );
+        assert!(
+            client.code.contains("<button>x</button>"),
+            "{}",
+            client.code
+        );
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(
+            server.code.contains("${$.attr('id', id)}"),
+            "{}",
+            server.code
+        );
+        assert!(
+            server
+                .code
+                .contains("${$.attr('data-label', `value ${(id)}`)}"),
+            "{}",
+            server.code
+        );
     }
 
     #[test]
