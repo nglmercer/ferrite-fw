@@ -559,6 +559,7 @@ fn strip_residual_typescript(
     let id = filename.to_string_lossy().into_owned();
     let mut request = TransformRequest::new(id, code.clone(), ferrite_core::ModuleType::Ts);
     request.sourcemap = true;
+    request.typescript_only_remove_type_imports = true;
     let transformed = compiler.transform(request)?;
     *map = match (transformed.map, map.take()) {
         (Some(outer), Some(inner)) => Some(ferrite_transform::chain_source_maps(
@@ -738,6 +739,18 @@ mod tests {
         let mut map = None;
         strip_residual_typescript(&mut code, &mut map, Path::new("/src/App.vue")).unwrap();
         assert!(!code.contains("<number>"), "{code}");
+    }
+
+    #[test]
+    fn typescript_cleanup_preserves_value_imports_used_only_as_types() {
+        let mut code =
+            "import { Example } from './types';\nconst value: Example = {};\n".to_string();
+        let mut map = None;
+        strip_residual_typescript(&mut code, &mut map, Path::new("/src/App.vue")).unwrap();
+        assert!(
+            code.contains("from './types'") || code.contains("from \"./types\""),
+            "{code}"
+        );
     }
 
     #[test]
