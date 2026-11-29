@@ -277,15 +277,16 @@ fn prepare_script(
             state_vars.insert(captures[1].to_string());
         }
         let inner = &raw[call.open + 1..call.close];
-        let object_literal = inner.trim_start().starts_with('{');
+        let proxied_literal =
+            inner.trim_start().starts_with('{') || inner.trim_start().starts_with('[');
         client.push_str(&raw[cursor..call.start]);
-        if object_literal {
+        if proxied_literal {
             client.push_str("$.state($.proxy(");
         } else {
             client.push_str("$.state(");
         }
         client.push_str(inner);
-        if object_literal {
+        if proxied_literal {
             client.push(')');
         }
         client.push(')');
@@ -1994,6 +1995,19 @@ let count: number = $state(0);
             result.code.contains("$.get(count).value += 1"),
             "{}",
             result.code
+        );
+        let array = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let items = $state([1]);</script><p>{items.length}</p>",
+            ),
+        )
+        .unwrap();
+        assert!(
+            array.code.contains("$.state($.proxy([1]))"),
+            "{}",
+            array.code
         );
     }
 
