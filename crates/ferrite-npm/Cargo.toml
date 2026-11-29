@@ -22,3 +22,6 @@ tracing = { workspace = true }
 tempfile = { workspace = true }
 
 globset = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+junction = { version = "=1.4.1", default-features = false }
