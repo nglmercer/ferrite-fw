@@ -159,6 +159,7 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
         matches!(request.target, crate::compiler_host::CompileTarget::Server),
     )?;
     let state_vars = script.state_vars.clone();
+    let proxied_states = script.proxied_states.clone();
     let server = matches!(request.target, crate::compiler_host::CompileTarget::Server);
     let code = if server {
         let body = render_ssr_fragment(
@@ -176,7 +177,13 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
             body
         )
     } else {
-        let mut client = ClientCodegen::new(&state_vars, &scope_hash, &selectors, &request.source);
+        let mut client = ClientCodegen::new(
+            &state_vars,
+            &proxied_states,
+            &scope_hash,
+            &selectors,
+            &request.source,
+        );
         let template = client
             .compile_fragment(&root_ast.fragment, "$$fragment", true)
             .map_err(error)?;
@@ -227,6 +234,7 @@ struct PreparedScript {
     client_imports: String,
     server_imports: String,
     state_vars: BTreeSet<String>,
+    proxied_states: BTreeSet<String>,
 }
 
 fn prepare_script(
@@ -263,6 +271,7 @@ fn prepare_script(
     let calls = find_state_calls(raw)
         .map_err(|message| FerriteError::Build(format!("{}: {message}", filename.display())))?;
     let mut state_vars = BTreeSet::new();
+    let mut proxied_states = BTreeSet::new();
     let mut client = String::with_capacity(raw.len());
     let mut server = String::with_capacity(raw.len());
     let mut cursor = 0;
@@ -273,12 +282,16 @@ fn prepare_script(
                 filename.display()
             )));
         }
-        if let Some(captures) = declaration.captures(&raw[..call.start]) {
-            state_vars.insert(captures[1].to_string());
-        }
         let inner = &raw[call.open + 1..call.close];
         let proxied_literal =
             inner.trim_start().starts_with('{') || inner.trim_start().starts_with('[');
+        if let Some(captures) = declaration.captures(&raw[..call.start]) {
+            let name = captures[1].to_string();
+            state_vars.insert(name.clone());
+            if proxied_literal {
+                proxied_states.insert(name);
+            }
+        }
         client.push_str(&raw[cursor..call.start]);
         if proxied_literal {
             client.push_str("$.state($.proxy(");
@@ -306,7 +319,7 @@ fn prepare_script(
     let server = strip_typescript(server, typescript, filename)?;
     let (client_imports, client) = hoist_imports(client, filename)?;
     let (server_imports, server) = hoist_imports(server, filename)?;
-    let client = rewrite_script_state_references(&client, &state_vars)
+    let client = rewrite_script_state_references(&client, &state_vars, &proxied_states)
         .map_err(|message| FerriteError::Build(format!("{}: {message}", filename.display())))?;
     Ok(PreparedScript {
         client,
@@ -314,6 +327,7 @@ fn prepare_script(
         client_imports,
         server_imports,
         state_vars,
+        proxied_states,
     })
 }
 
@@ -583,6 +597,7 @@ fn find_matching_paren(source: &str, open: usize) -> std::result::Result<usize, 
 
 struct ClientCodegen<'a> {
     state_vars: &'a BTreeSet<String>,
+    proxied_states: &'a BTreeSet<String>,
     scope_hash: &'a str,
     selectors: &'a [String],
     source: &'a str,
@@ -594,12 +609,14 @@ struct ClientCodegen<'a> {
 impl<'a> ClientCodegen<'a> {
     fn new(
         state_vars: &'a BTreeSet<String>,
+        proxied_states: &'a BTreeSet<String>,
         scope_hash: &'a str,
         selectors: &'a [String],
         source: &'a str,
     ) -> Self {
         Self {
             state_vars,
+            proxied_states,
             scope_hash,
             selectors,
             source,
@@ -753,7 +770,13 @@ impl<'a> ClientCodegen<'a> {
                 self.operations.push_str(&format!(
                     "\tvar {text_variable} = $.child({variable});\n\t$.reset({variable});\n"
                 ));
-                let template = text_template(&children, self.state_vars, self.source, true)?;
+                let template = text_template(
+                    &children,
+                    self.state_vars,
+                    self.proxied_states,
+                    self.source,
+                    true,
+                )?;
                 self.operations.push_str(&format!(
                     "\t$.template_effect(() => $.set_text({text_variable}, `{template}`));\n"
                 ));
@@ -800,7 +823,11 @@ impl<'a> ClientCodegen<'a> {
                         if let AttributeValueKind::ExpressionTag(tag) = &named.value {
                             let event = &named.name[2..];
                             let expression = expression_source(self.source, &tag.expression);
-                            let rewritten = rewrite_state_expression(&expression, self.state_vars)?;
+                            let rewritten = rewrite_state_expression(
+                                &expression,
+                                self.state_vars,
+                                self.proxied_states,
+                            )?;
                             self.operations.push_str(&format!(
                                 "\t{variable}.addEventListener({event:?}, function (...$$args) {{ ({rewritten})?.apply(this, $$args); }});\n"
                             ));
@@ -814,7 +841,11 @@ impl<'a> ClientCodegen<'a> {
                         if expression.is_empty() {
                             return Err("shorthand event directives are not yet supported".into());
                         }
-                        let rewritten = rewrite_state_expression(expression, self.state_vars)?;
+                        let rewritten = rewrite_state_expression(
+                            expression,
+                            self.state_vars,
+                            self.proxied_states,
+                        )?;
                         let event = &*directive.name;
                         self.operations.push_str(&format!(
                             "\t{variable}.addEventListener({event:?}, function (...$$args) {{ ({rewritten})?.apply(this, $$args); }});\n"
@@ -929,6 +960,7 @@ fn expression_source<'a>(
 fn text_template(
     nodes: &[TemplateNode<'_>],
     state_vars: &BTreeSet<String>,
+    proxied_states: &BTreeSet<String>,
     source: &str,
     client: bool,
 ) -> std::result::Result<String, String> {
@@ -940,7 +972,7 @@ fn text_template(
             TemplateNode::Node(Node::ExpressionTag(tag)) => {
                 let mut expression = expression_source(source, &tag.expression).to_string();
                 if client {
-                    expression = rewrite_state_expression(&expression, state_vars)?;
+                    expression = rewrite_state_expression(&expression, state_vars, proxied_states)?;
                 }
                 output.push_str(&format!("${{({expression}) ?? ''}}"));
             }
@@ -1150,9 +1182,18 @@ fn state_reference_replacement(reference: &StateReference) -> String {
     }
 }
 
+#[cfg(test)]
+fn rewrite_state_expression_with_empty_proxies(
+    expression: &str,
+    state_vars: &BTreeSet<String>,
+) -> std::result::Result<String, String> {
+    rewrite_state_expression(expression, state_vars, &BTreeSet::new())
+}
+
 fn rewrite_state_expression(
     expression: &str,
     state_vars: &BTreeSet<String>,
+    proxied_states: &BTreeSet<String>,
 ) -> std::result::Result<String, String> {
     let analysis = analyze_state_expression(expression, state_vars)?;
     if analysis.unsupported_write {
@@ -1237,7 +1278,11 @@ fn rewrite_state_expression(
         edits.push((
             assignment.start,
             assignment.end,
-            format!("$.set({}, {value})", assignment.name),
+            if proxied_states.contains(&assignment.name) {
+                format!("$.set({}, {value}, true)", assignment.name)
+            } else {
+                format!("$.set({}, {value})", assignment.name)
+            },
         ));
     }
     for reference in reads.iter().filter(|reference| !reference.write) {
@@ -1398,6 +1443,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for ScriptVisitor<'_, '_> {
 fn rewrite_script_state_references(
     script: &str,
     state_vars: &BTreeSet<String>,
+    proxied_states: &BTreeSet<String>,
 ) -> std::result::Result<String, String> {
     if state_vars.is_empty() {
         return Ok(script.to_string());
@@ -1485,7 +1531,11 @@ fn rewrite_script_state_references(
         edits.push((
             assignment.start,
             assignment.end,
-            format!("$.set({}, {value})", assignment.name),
+            if proxied_states.contains(&assignment.name) {
+                format!("$.set({}, {value}, true)", assignment.name)
+            } else {
+                format!("$.set({}, {value})", assignment.name)
+            },
         ));
     }
     for reference in reads.iter().filter(|reference| !reference.write) {
@@ -1996,6 +2046,21 @@ let count: number = $state(0);
     }
 
     #[test]
+    fn reassigned_proxy_state_uses_proxying_set() {
+        let source = "<script>let obj = $state({ value: 0 }); function reset() { obj = { value: 2 } }</script><button onclick={reset}>{obj.value}</button>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            result.code.contains("$.set(obj, { value: 2 }, true)"),
+            "{}",
+            result.code
+        );
+    }
+
+    #[test]
     fn regex_literals_in_state_initializers_compile() {
         let source =
             "<script>let pattern = $state(/[{(]+\\/text/);</script><p>{pattern.source}</p>";
@@ -2175,32 +2240,32 @@ let count: number = $state(0);
     fn reactive_rewrite_uses_javascript_semantics() {
         let states = BTreeSet::from(["count".to_string()]);
         assert_eq!(
-            rewrite_state_expression("count + 1", &states).unwrap(),
+            rewrite_state_expression_with_empty_proxies("count + 1", &states).unwrap(),
             "$.get(count) + 1"
         );
         assert_eq!(
-            rewrite_state_expression("obj.count + 'count'", &states).unwrap(),
+            rewrite_state_expression_with_empty_proxies("obj.count + 'count'", &states).unwrap(),
             "obj.count + 'count'"
         );
         assert_eq!(
-            rewrite_state_expression("({ count: count })", &states).unwrap(),
+            rewrite_state_expression_with_empty_proxies("({ count: count })", &states).unwrap(),
             "({ count: $.get(count) })"
         );
         assert_eq!(
-            rewrite_state_expression("(count) => count + 1", &states).unwrap(),
+            rewrite_state_expression_with_empty_proxies("(count) => count + 1", &states).unwrap(),
             "(count) => count + 1"
         );
         assert_eq!(
-            rewrite_state_expression("`count: ${count}`", &states).unwrap(),
+            rewrite_state_expression_with_empty_proxies("`count: ${count}`", &states).unwrap(),
             "`count: ${$.get(count)}`"
         );
         assert_eq!(
-            rewrite_state_expression("() => count += 1", &states).unwrap(),
+            rewrite_state_expression_with_empty_proxies("() => count += 1", &states).unwrap(),
             "() => $.set(count, $.get(count) + (1))"
         );
-        assert!(rewrite_state_expression("() => count++", &states).is_err());
+        assert!(rewrite_state_expression_with_empty_proxies("() => count++", &states).is_err());
         assert_eq!(
-            rewrite_state_expression("() => count.value = 1", &states).unwrap(),
+            rewrite_state_expression_with_empty_proxies("() => count.value = 1", &states).unwrap(),
             "() => $.get(count).value = 1"
         );
     }
