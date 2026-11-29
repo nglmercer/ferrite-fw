@@ -171,7 +171,8 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
         )
         .map_err(error)?;
         format!(
-            "import * as $ from 'svelte/internal/server';\n\nexport default function {component}($$renderer) {{\n{}\n\t$$renderer.push(`{}`);\n}}\n",
+            "import * as $ from 'svelte/internal/server';\n{}\nexport default function {component}($$renderer) {{\n{}\n\t$$renderer.push(`{}`);\n}}\n",
+            script.server_imports,
             indent(&script.server),
             body
         )
@@ -183,7 +184,9 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
         if template.trim().is_empty() {
             return Err(error("component template is empty".into()));
         }
-        let mut output = String::from("import 'svelte/internal/disclose-version';\nimport * as $ from 'svelte/internal/client';\n\n");
+        let mut output = String::from("import 'svelte/internal/disclose-version';\nimport * as $ from 'svelte/internal/client';\n");
+        output.push_str(&script.client_imports);
+        output.push('\n');
         output.push_str(&format!(
             "var $$root = $.from_html(`{}`, 1);\n\n",
             escape_template(&template)
@@ -224,6 +227,8 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
 struct PreparedScript {
     client: String,
     server: String,
+    client_imports: String,
+    server_imports: String,
     state_vars: BTreeSet<String>,
 }
 
@@ -249,9 +254,9 @@ fn prepare_script(
             )));
         }
     }
-    if has_top_level_keyword(raw, "import") || has_top_level_keyword(raw, "export") {
+    if has_top_level_keyword(raw, "export") {
         return Err(FerriteError::Build(format!(
-            "{}: imports and exports in component scripts are not yet supported by the Rust-native Svelte compiler",
+            "{}: exports in component scripts are not yet supported by the Rust-native Svelte compiler",
             filename.display()
         )));
     }
@@ -301,13 +306,60 @@ fn prepare_script(
     server.push_str(&raw[cursor..]);
     let client = strip_typescript(client, typescript, filename)?;
     let server = strip_typescript(server, typescript, filename)?;
+    let (client_imports, client) = hoist_imports(client, filename)?;
+    let (server_imports, server) = hoist_imports(server, filename)?;
     let client = rewrite_script_state_references(&client, &state_vars)
         .map_err(|message| FerriteError::Build(format!("{}: {message}", filename.display())))?;
     Ok(PreparedScript {
         client,
         server,
+        client_imports,
+        server_imports,
         state_vars,
     })
+}
+
+fn hoist_imports(code: String, filename: &Path) -> Result<(String, String)> {
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, &code, oxc_span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(FerriteError::Build(format!(
+            "{}: component script is not valid JavaScript after TypeScript stripping",
+            filename.display()
+        )));
+    }
+    let mut imports = String::new();
+    let mut removals = Vec::new();
+    for statement in parsed.program.body.iter() {
+        match statement {
+            oxc_ast::ast::Statement::ImportDeclaration(import) => {
+                let start = import.span.start as usize;
+                let end = import.span.end as usize;
+                imports.push_str(&code[start..end]);
+                imports.push('\n');
+                removals.push((start, end));
+            }
+            oxc_ast::ast::Statement::ExportAllDeclaration(_)
+            | oxc_ast::ast::Statement::ExportDefaultDeclaration(_)
+            | oxc_ast::ast::Statement::ExportDeclaration(_)
+            | oxc_ast::ast::Statement::ExportNamedDeclaration(_)
+            | oxc_ast::ast::Statement::ExportFromDeclaration(_) => {
+                return Err(FerriteError::Build(format!(
+                    "{}: exports in component scripts are not yet supported by the Rust-native Svelte compiler",
+                    filename.display()
+                )));
+            }
+            _ => {}
+        }
+    }
+    if removals.is_empty() {
+        return Ok((imports, code));
+    }
+    let mut body = code;
+    for (start, end) in removals.into_iter().rev() {
+        body.replace_range(start..end, "");
+    }
+    Ok((imports, body))
 }
 
 fn has_top_level_keyword(source: &str, keyword: &str) -> bool {
@@ -1742,7 +1794,7 @@ let count: number = $state(0);
     #[test]
     fn unsupported_constructs_fail_loudly() {
         for source in [
-            "<script>import x from './x';</script><p>{x}</p>",
+            "<script>export const x = 1;</script><p>{x}</p>",
             "{#each items as item}<p>{item}</p>{/each}",
             "<script>let count = $derived(1);</script><p>{count}</p>",
         ] {
@@ -1766,6 +1818,29 @@ let count: number = $state(0);
         .unwrap_err()
         .to_string();
         assert!(error.contains("complex CSS selector"), "{error}");
+    }
+
+    #[test]
+    fn component_script_imports_are_hoisted() {
+        let source = "<script>import { format } from './util.js'; let count = $state(0);</script><p>{format(count)}</p>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        let import_at = result
+            .code
+            .find("import { format } from './util.js';")
+            .unwrap();
+        let factory_at = result.code.find("var $$root").unwrap();
+        assert!(import_at < factory_at, "{}", result.code);
+        let function_at = result.code.find("export default function").unwrap();
+        assert!(import_at < function_at, "{}", result.code);
+        assert!(
+            result.code.contains("format($.get(count))"),
+            "{}",
+            result.code
+        );
     }
 
     #[test]
