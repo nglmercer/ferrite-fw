@@ -1808,6 +1808,15 @@ async fn generated_svelte_native_dev_browser(kind: ferrite_e2e::BrowserKind) {
             .get_mut(&format!("src/main.{language}"))
             .unwrap()
             .push_str("\nglobalThis.__hydrated = true;\n");
+        let component = generated.get_mut("src/App.svelte").unwrap();
+        *component = component.replace("onclick={() => count += 1}", "onclick={increment}");
+        *component = component.replace(
+            "</script>",
+            "function increment() { count += 1 }
+function readCount() { return count * 2 }
+</script>",
+        );
+        assert!(component.contains("onclick={increment}"), "{component}");
         let inputs: Vec<_> = generated
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str()))
