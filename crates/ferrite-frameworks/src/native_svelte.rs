@@ -733,9 +733,10 @@ impl<'a> ClientCodegen<'a> {
         if let Some(variable) = &variable {
             let dynamic_class_scoped = dynamic_attributes.iter().any(|(name, _)| name == "class")
                 && element_matches_dynamic_class_selectors(element, self.selectors);
-            if dynamic_attributes
-                .iter()
-                .any(|(name, _)| name == "value" || name == "checked")
+            if element.name.eq_ignore_ascii_case("input")
+                && dynamic_attributes
+                    .iter()
+                    .any(|(name, _)| name == "value" || name == "checked")
             {
                 self.operations
                     .push_str(&format!("\t$.remove_input_defaults({variable});\n"));
@@ -880,8 +881,8 @@ fn validate_dynamic_attribute_target(element: &str, name: &str) -> std::result::
     let element = element.to_ascii_lowercase();
     let name = name.to_ascii_lowercase();
     match name.as_str() {
-        "value" if element != "input" => Err(format!(
-            "dynamic `value` attributes on <{element}> are not yet supported; use <input> or the embedded compiler"
+        "value" if element != "input" && element != "button" => Err(format!(
+            "dynamic `value` attributes on <{element}> are not yet supported; use <input>, <button>, or the embedded compiler"
         )),
         "checked" if element != "input" => Err(format!(
             "dynamic `checked` attributes are only supported on <input> in the Rust-native compiler"
@@ -2878,6 +2879,23 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         .unwrap();
         assert!(
             result.code.contains("instanceof SVGElement ? 0 : 1"),
+            "{}",
+            result.code
+        );
+    }
+    #[test]
+    fn dynamic_button_value_compiles() {
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let action = $state('save');</script><button value={action}>x</button>",
+            ),
+        )
+        .unwrap();
+        assert!(result.code.contains("$.set_value"), "{}", result.code);
+        assert!(
+            !result.code.contains("remove_input_defaults"),
             "{}",
             result.code
         );
