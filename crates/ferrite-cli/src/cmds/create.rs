@@ -49,14 +49,14 @@ pub(crate) async fn create(args: CreateArgs) -> ferrite::Result<()> {
         Some("node") if matches!(framework, "vue" | "svelte") => {
             profile.compiler_host = "node";
         }
-        Some("rust") if matches!(framework, "vue" | "svelte") => {
+        Some("rust") if framework == "vue" => {
             profile.compiler_host = "rust";
         }
         Some(host) => {
             return Err(ferrite::FerriteError::Config(format!(
                 "{framework} does not support compiler host {host}; use {}. Compiler host does not select an SSR runtime",
                 if matches!(framework, "vue" | "svelte") {
-                    "--compiler-host embedded, experimental --compiler-host rust, or transitional --compiler-host node"
+                    "--compiler-host embedded or transitional --compiler-host node (Vue also supports experimental --compiler-host rust)"
                 } else {
                     match profile.compiler_host {
                         "node" => "--compiler-host node",

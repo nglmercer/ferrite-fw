@@ -125,9 +125,12 @@ impl FrameworkConfig {
             match self.compiler_host.as_deref() {
                 Some("node") => {}
                 Some("embedded") => {}
-                Some("rust") => {}
+                Some("rust") if self.enabled.iter().all(|name| name == "vue") => {}
+                Some("rust") => {
+                    return Err(FerriteError::Config("the experimental Rust compiler host is only available for Vue; Svelte must use the official embedded compiler or transitional explicit Node compiler".into()));
+                }
                 _ => {
-                    return Err(FerriteError::Config("official framework compilation requires explicit framework.compiler_host = \"node\", \"embedded\", or \"rust\"; SSR runtime is configured separately".into()));
+                    return Err(FerriteError::Config("official framework compilation requires explicit framework.compiler_host = \"node\" or \"embedded\" (Vue may also use experimental \"rust\"); SSR runtime is configured separately".into()));
                 }
             }
         }
@@ -1847,6 +1850,20 @@ compiler_host='embedded'",
         assert_eq!(
             embedded.framework.unwrap().compiler_host.as_deref(),
             Some("embedded")
+        );
+        let vue_rust = resolve_config(
+            parse(
+                "[framework]
+enabled=['vue']
+compiler_host='rust'",
+            ),
+            None,
+            CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            vue_rust.framework.unwrap().compiler_host.as_deref(),
+            Some("rust")
         );
         let enabled = parse(
             "[framework]\nenabled=['vue','svelte']\ncompiler_host='node'\n[runtime]\nbackend='boa'",

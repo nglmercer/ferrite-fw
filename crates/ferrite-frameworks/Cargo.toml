@@ -21,7 +21,6 @@ oxc_sourcemap = { workspace = true }
 ferrite-runtime = { workspace = true, optional = true }
 
 url = { workspace = true }
-svelte-syntax = "=0.1.5"
 oxc_allocator = { workspace = true }
 oxc_ast = { workspace = true }
 oxc_ast_visit = { workspace = true }

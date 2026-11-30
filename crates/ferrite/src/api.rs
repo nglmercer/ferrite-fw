@@ -191,12 +191,11 @@ impl Config {
                                         resolved.lockfile(),
                                     )?,
                                 ),
-                                crate::frameworks::compiler_host::Framework::Svelte => Arc::new(
-                                    crate::frameworks::native_svelte::NativeSvelteCompilerHost::new(
-                                        resolved.root.clone(),
-                                        resolved.lockfile(),
-                                    )?,
-                                ),
+                                crate::frameworks::compiler_host::Framework::Svelte => {
+                                    return Err(ferrite_core::FerriteError::Config(
+                                        "Svelte no longer has an in-repo Rust compiler host; use embedded official compilation or transitional explicit Node".into(),
+                                    ));
+                                }
                             },
                             _ => Arc::new(
                                 crate::frameworks::compiler_host::NodeCompilerHost::new(

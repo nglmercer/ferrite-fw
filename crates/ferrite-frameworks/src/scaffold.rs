@@ -177,7 +177,7 @@ pub fn files(profile: &TemplateProfile, name: &str) -> Result<BTreeMap<String, S
     let transitional_node = matches!(profile.framework, "vue" | "svelte")
         && profile.compiler_host == "node"
         && canonical.compiler_host == "embedded";
-    let experimental_rust_host = matches!(profile.framework, "vue" | "svelte")
+    let experimental_rust_host = profile.framework == "vue"
         && profile.compiler_host == "rust"
         && canonical.compiler_host == "embedded";
     let host_allowed = profile.compiler_host == canonical.compiler_host
@@ -447,13 +447,12 @@ pub fn svelte_ssr_files(
     compiler_host: &str,
     ssr_runtime: &str,
 ) -> Result<BTreeMap<String, String>> {
-    if !matches!(compiler_host, "embedded" | "node" | "rust") || ssr_runtime != "rquickjs" {
-        return Err(FerriteError::Config("experimental Svelte SSR generation requires embedded, Rust-native, or transitional explicit Node compilation, plus separate rquickjs SSR runtime; other combinations are unavailable".into()));
+    if !matches!(compiler_host, "embedded" | "node") || ssr_runtime != "rquickjs" {
+        return Err(FerriteError::Config("experimental Svelte SSR generation requires embedded official compilation or transitional explicit Node compilation, plus separate rquickjs SSR runtime; other combinations are unavailable".into()));
     }
     let mut profile = select("svelte", language, "client")?.clone();
     profile.compiler_host = match compiler_host {
         "node" => "node",
-        "rust" => "rust",
         _ => "embedded",
     };
     let mut generated = files(&profile, name)?;
@@ -918,6 +917,7 @@ mod vue_ssr_generation_tests {
         }
         let transitional = super::svelte_ssr_files("app", "js", "node", "rquickjs").unwrap();
         assert!(transitional["ferrite.toml"].contains("compiler_host = \"node\""));
+        assert!(super::svelte_ssr_files("app", "js", "rust", "rquickjs").is_err());
         assert!(super::svelte_ssr_files("app", "js", "native", "rquickjs").is_err());
         assert!(super::svelte_ssr_files("app", "js", "node", "node").is_err());
     }
