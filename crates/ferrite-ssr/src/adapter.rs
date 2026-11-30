@@ -357,7 +357,7 @@ fn rewrite_tag_urls(tag: &str, depth: usize) -> String {
                     output.push(bytes[index]);
                     index += 1;
                 }
-                let (end, _quoted) = match bytes.get(index) {
+                let (end, quoted_value) = match bytes.get(index) {
                     Some(b'"' | b'\'') => {
                         let quote = bytes[index];
                         output.push(quote);
@@ -383,7 +383,12 @@ fn rewrite_tag_urls(tag: &str, depth: usize) -> String {
                 } else {
                     output.extend_from_slice(&bytes[index..end]);
                 }
-                index = end;
+                if quoted_value && end < bytes.len() {
+                    output.push(bytes[end]);
+                    index = end + 1;
+                } else {
+                    index = end;
+                }
                 continue;
             }
         }
