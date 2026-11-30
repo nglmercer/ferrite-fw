@@ -161,8 +161,8 @@ def fetch_text(port, path, timeout=0.5):
         return response.status, response.read().decode("utf-8", errors="replace")
 
 
-def wait_for_http(process, port, path, expected, timeout_ms, log_path):
-    started = monotonic_ms()
+def wait_for_http(process, port, path, expected, timeout_ms, log_path, started=None):
+    started = started if started is not None else monotonic_ms()
     deadline = started + timeout_ms
     last_error = "not attempted"
     while monotonic_ms() < deadline:
@@ -185,6 +185,7 @@ class ServerProcess:
     def __init__(self, command, cwd, log_path):
         self.log_path = log_path
         self._stream = log_path.open("w")
+        self.started_ms = monotonic_ms()
         self.process = subprocess.Popen(
             command,
             cwd=cwd,
@@ -310,7 +311,7 @@ class HmrWebSocket:
 
 
 def chromium_binary():
-    configured = os.environ.get("FERRITE_PERF_BROWSER") or os.environ.get("CHROME_PATH")
+    configured = os.environ.get("FERRITE_PERF_BROWSER") or os.environ.get("FERRITE_CHROMIUM_PATH") or os.environ.get("CHROME_PATH")
     if configured and Path(configured).is_file():
         return configured
     for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
@@ -612,7 +613,7 @@ def measure(args):
         )
         try:
             startup, _ = wait_for_http(
-                dev.process, dev_port, "/", "/src/main.ts", args.timeout * 1000, dev_log
+                dev.process, dev_port, "/", "/src/main.ts", args.timeout * 1000, dev_log, dev.started_ms
             )
             metric(metrics, "dev.startup_ms", startup)
             metric(metrics, "dev.startup_cold_ms", startup)
@@ -630,38 +631,43 @@ def measure(args):
                     raise RuntimeError(f"unexpected HMR handshake message: {hello}")
                 marker = f"PERF_MARKER_{int(time.time() * 1000)}"
                 main = project / "src/main.ts"
+                def invalidation_probe():
+                    deadline = hmr_started + min(args.timeout * 1000, 10000)
+                    while monotonic_ms() < deadline:
+                        try:
+                            _, body = fetch_text(dev_port, "/src/main.ts", timeout=0.5)
+                            if marker in body:
+                                return round_ms(monotonic_ms() - hmr_started)
+                        except (OSError, urllib.error.URLError, http.client.HTTPException):
+                            pass
+                        time.sleep(0.02)
+                    raise RuntimeError("dev server did not invalidate the edited module")
+
+                def browser_probe():
+                    deadline = hmr_started + min(args.timeout * 1000, 10000)
+                    while monotonic_ms() < deadline:
+                        try:
+                            value = cdp.evaluate(
+                                "document.getElementById('perf-root') && document.getElementById('perf-root').textContent"
+                            )
+                        except RuntimeError:
+                            value = None
+                        if value == marker:
+                            return round_ms(monotonic_ms() - hmr_started)
+                        time.sleep(0.02)
+                    raise RuntimeError("browser did not apply the HMR update")
+
                 hmr_started = monotonic_ms()
                 main.write_text(main.read_text().replace("PERF_MARKER_INITIAL", marker))
-                message = websocket.read_message(timeout=min(args.timeout, 10))
-                if "update" not in message and "full-reload" not in message:
-                    raise RuntimeError(f"unexpected HMR change message: {message}")
-                metric(metrics, "dev.hmr_update_ms", round_ms(monotonic_ms() - hmr_started))
-                invalidation_deadline = hmr_started + min(args.timeout * 1000, 10000)
-                while monotonic_ms() < invalidation_deadline:
-                    try:
-                        _, body = fetch_text(dev_port, "/src/main.ts", timeout=0.5)
-                        if marker in body:
-                            break
-                    except (OSError, urllib.error.URLError, http.client.HTTPException):
-                        pass
-                    time.sleep(0.02)
-                else:
-                    raise RuntimeError("dev server did not invalidate the edited module")
-                metric(metrics, "dev.hmr_invalidation_ms", round_ms(monotonic_ms() - hmr_started))
-                browser_deadline = hmr_started + min(args.timeout * 1000, 10000)
-                while monotonic_ms() < browser_deadline:
-                    try:
-                        value = cdp.evaluate(
-                            "document.getElementById('perf-root') && document.getElementById('perf-root').textContent"
-                        )
-                    except RuntimeError:
-                        value = None
-                    if value == marker:
-                        break
-                    time.sleep(0.02)
-                else:
-                    raise RuntimeError("browser did not apply the HMR update")
-                metric(metrics, "dev.hmr_browser_update_ms", round_ms(monotonic_ms() - hmr_started))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as probes:
+                    invalidation_future = probes.submit(invalidation_probe)
+                    browser_future = probes.submit(browser_probe)
+                    message = websocket.read_message(timeout=min(args.timeout, 10))
+                    if "update" not in message and "full-reload" not in message:
+                        raise RuntimeError(f"unexpected HMR change message: {message}")
+                    metric(metrics, "dev.hmr_update_ms", round_ms(monotonic_ms() - hmr_started))
+                    metric(metrics, "dev.hmr_invalidation_ms", invalidation_future.result())
+                    metric(metrics, "dev.hmr_browser_update_ms", browser_future.result())
             finally:
                 websocket.close()
                 if cdp:
