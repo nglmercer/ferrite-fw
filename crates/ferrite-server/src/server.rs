@@ -128,7 +128,7 @@ impl DevServer {
             .await?;
         if module.is_raw_bytes {
             let bytes = std::fs::read(self.id_to_file(&module.id)?)?;
-            let content_type = ferrite_assets::content_type(&module.id.0);
+            let content_type = ferrite_assets::content_type(module.id.split_query().0);
             return Ok(PipelineResponse::bytes(bytes, content_type));
         }
         let content_type = if module.module_type == ModuleType::Css

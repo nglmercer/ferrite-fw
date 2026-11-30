@@ -131,6 +131,11 @@ async fn assets_raw_shim_and_direct() {
         .await
         .unwrap();
     assert!(versioned.is_raw_bytes);
+    let response = server.transform_request("/src/logo.svg?v=1").await.unwrap();
+    assert!(
+        response.content_type.starts_with("image/svg"),
+        "{response:?}"
+    );
 }
 
 #[tokio::test]
