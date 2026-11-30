@@ -15,7 +15,8 @@ import cycle from './a.cjs';
 import conditional from './conditional.cjs';
 import nullValue from './null.cjs';
 import optional from './optional.cjs';
-window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default, optionalSame: namespace.optionalSame, optionalReexport, optional };
+import resolution from './resolve.cjs';
+window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default, optionalSame: namespace.optionalSame, optionalReexport, optional, resolution };
 document.querySelector('#count').onclick = event => event.target.textContent = String(Number(event.target.textContent) + math.answer);
 "#),
         ("math.cjs", r#"
@@ -39,6 +40,10 @@ exports.default = 'inner-default';
         (
             "optional.cjs",
             "let value = 'fallback'; try { value = require('./present.cjs').value; require('./missing-optional.cjs'); } catch (error) { if (!error || error.code !== 'MODULE_NOT_FOUND') throw error; } module.exports = value;",
+        ),
+        (
+            "resolve.cjs",
+            "exports.present = require.resolve('./present.cjs'); exports.modulePresent = module.require.resolve('./present.cjs'); let missing = 'caught'; try { require.resolve('./missing-resolution.cjs'); missing = 'missed'; } catch (error) { if (!error || error.code !== 'MODULE_NOT_FOUND') throw error; } exports.missing = missing;",
         ),
         ("data.json", "{\"answer\":42}"),
     ])
@@ -267,7 +272,7 @@ async fn assert_result(page: &ferrite_e2e::Page, answer: u32) {
     let result: serde_json::Value = page.evaluate("window.result").await.unwrap();
     assert_eq!(
         result,
-        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default", "optionalSame": true, "optionalReexport": answer, "optional": "present" })
+        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default", "optionalSame": true, "optionalReexport": answer, "optional": "present", "resolution": { "present": "/present.cjs", "modulePresent": "/present.cjs", "missing": "caught" } })
     );
     assert!(page.page_errors().is_empty(), "{:?}", page.page_errors());
 }

@@ -563,9 +563,51 @@ impl DevServer {
                 metadata.reexports.push(target);
             }
         }
+        let mut resolutions = BTreeMap::new();
+        for specifier in analysis
+            .resolve_requires
+            .iter()
+            .chain(analysis.caught_resolve_requires.iter())
+        {
+            let caught = analysis.caught_resolve_requires.contains(specifier);
+            match self
+                .resolve_id_with_kind(
+                    ctx,
+                    specifier,
+                    Some(&module.id),
+                    environment,
+                    ResolveKind::Require,
+                )
+                .await
+            {
+                Ok(resolved) => {
+                    let target = if resolved.external {
+                        specifier.to_string()
+                    } else if resolved.id.0.starts_with('\0') {
+                        virtual_url(&resolved.id.0)
+                    } else {
+                        resolved.id.0
+                    };
+                    resolutions.insert(specifier.clone(), target);
+                }
+                Err(_) if caught => {}
+                Err(error) => {
+                    return Err(ferrite_core::FerriteError::Resolve(format!(
+                        "cannot resolve require.resolve({specifier:?}) from {}: {error}",
+                        module.id.0
+                    )));
+                }
+            }
+        }
         let sourcemap = self.inner.config.build.sourcemap.enabled();
         let (code, map) = if factory {
-            commonjs_factory(&module.id.0, &module.code, &targets, sourcemap)?
+            commonjs_factory(
+                &module.id.0,
+                &module.code,
+                &targets,
+                &resolutions,
+                sourcemap,
+            )?
         } else {
             let mut names = metadata.names.clone();
             let mut dependencies = module.dependencies.clone();
@@ -586,6 +628,7 @@ impl DevServer {
                     &module.code,
                     &names,
                     &targets,
+                    &resolutions,
                     sourcemap,
                 )?
             } else {
