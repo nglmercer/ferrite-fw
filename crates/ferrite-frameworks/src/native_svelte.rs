@@ -595,9 +595,6 @@ impl<'a> ClientCodegen<'a> {
                         }
                         AttributeValueKind::Values(values) => {
                             if values.iter().any(|part| matches!(part, AttributeValue::ExpressionTag(_))) {
-                                if &*named.name == "style" {
-                                    return Err("dynamic style attributes are not yet supported".into());
-                                }
                                 let expression = attribute_values_expression(
                                     values,
                                     self.state_vars,
@@ -623,9 +620,6 @@ impl<'a> ClientCodegen<'a> {
                             }
                         }
                         AttributeValueKind::ExpressionTag(tag) => {
-                            if &*named.name == "style" {
-                                return Err("dynamic style attributes are not yet supported".into());
-                            }
                             let expression = rewrite_state_expression(
                                 expression_source(self.source, &tag.expression),
                                 self.state_vars,
@@ -750,6 +744,10 @@ impl<'a> ClientCodegen<'a> {
                     };
                     self.operations.push_str(&format!(
                         "\t$.template_effect(() => $.set_class({variable}, {variable} instanceof SVGElement ? 0 : 1, $.clsx({expression}){hash}));\n"
+                    ));
+                } else if name == "style" {
+                    self.operations.push_str(&format!(
+                        "\t$.template_effect(() => $.set_style({variable}, {expression}));\n"
                     ));
                 } else if name == "value" {
                     self.operations.push_str(&format!(
@@ -1690,9 +1688,6 @@ fn render_ssr_element(
                         .iter()
                         .any(|part| matches!(part, AttributeValue::ExpressionTag(_)))
                     {
-                        if &*named.name == "style" {
-                            return Err("dynamic style attributes are not yet supported".into());
-                        }
                         validate_dynamic_attribute_target(&element.name, &named.name)?;
                         if &*named.name == "class" {
                             has_dynamic_class = true;
@@ -1715,6 +1710,8 @@ fn render_ssr_element(
                                 "${{$.attr_class($.clsx({}){})}}",
                                 expression, hash
                             ));
+                        } else if &*named.name == "style" {
+                            output.push_str(&format!("${{$.attr_style({})}}", expression));
                         } else {
                             output.push_str(&format!(
                                 "${{$.attr('{}', {}{})}}",
@@ -1746,9 +1743,6 @@ fn render_ssr_element(
                     }
                 }
                 AttributeValueKind::ExpressionTag(tag) => {
-                    if &*named.name == "style" {
-                        return Err("dynamic style attributes are not yet supported".into());
-                    }
                     validate_dynamic_attribute_target(&element.name, &named.name)?;
                     if &*named.name == "class" {
                         has_dynamic_class = true;
@@ -1761,6 +1755,11 @@ fn render_ssr_element(
                             "${{$.attr_class($.clsx({}){})}}",
                             expression_source(source, &tag.expression),
                             hash
+                        ));
+                    } else if &*named.name == "style" {
+                        output.push_str(&format!(
+                            "${{$.attr_style({})}}",
+                            expression_source(source, &tag.expression)
                         ));
                     } else {
                         output.push_str(&format!(
@@ -2898,6 +2897,26 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             !result.code.contains("remove_input_defaults"),
             "{}",
             result.code
+        );
+    }
+    #[test]
+    fn dynamic_style_uses_style_runtime() {
+        let source = "<script>let style = $state('color: red');</script><p style={style}>x</p>";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(client.code.contains("$.set_style"), "{}", client.code);
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(
+            server.code.contains("$.attr_style(style)"),
+            "{}",
+            server.code
         );
     }
 }
