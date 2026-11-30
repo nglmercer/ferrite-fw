@@ -61,6 +61,28 @@ pub(crate) fn decode_map_path(path: &str) -> Result<String> {
     }
     Ok(decoded)
 }
+pub(crate) fn split_target_suffix(target: &str) -> (&str, Option<&str>) {
+    match target.find(['?', '#']) {
+        Some(index) => (&target[..index], Some(&target[index..])),
+        None => (target, None),
+    }
+}
+
+fn validate_target_suffix(suffix: Option<&str>) -> std::result::Result<(), String> {
+    if suffix.is_some_and(|suffix| {
+        suffix.is_empty()
+            || matches!(suffix, "?" | "#")
+            || suffix.starts_with("?#")
+            || suffix.chars().any(char::is_control)
+            || suffix.contains(['\\', '\0'])
+    }) {
+        return Err(
+            "target query/fragment contains unsupported control characters or separators".into(),
+        );
+    }
+    Ok(())
+}
+
 fn target(
     target: &str,
     kind: MapKind,
@@ -71,8 +93,10 @@ fn target(
         |capture| target.replace('*', capture),
     );
     if let Some(relative) = target.strip_prefix("./") {
-        return decode_map_path(relative)
-            .map(|path| format!("./{path}"))
+        let (path, suffix) = split_target_suffix(relative);
+        validate_target_suffix(suffix)?;
+        return decode_map_path(path)
+            .map(|path| format!("./{path}{}", suffix.unwrap_or("")))
             .map_err(|error| error.to_string());
     }
     if kind == MapKind::Imports

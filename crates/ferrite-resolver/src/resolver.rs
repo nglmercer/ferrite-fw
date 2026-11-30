@@ -35,6 +35,24 @@ pub struct Resolver {
     pub lockfile: PathBuf,
 }
 
+fn merge_mapped_query(suffix: Option<&str>, query: Option<&str>) -> Option<String> {
+    let mapped = suffix.map(|suffix| {
+        if let Some(query) = suffix.strip_prefix('?') {
+            query.to_string()
+        } else {
+            suffix.to_string()
+        }
+    });
+    match (mapped, query) {
+        (Some(mapped), Some(query)) if !mapped.is_empty() && !query.is_empty() => {
+            Some(format!("{mapped}&{query}"))
+        }
+        (Some(mapped), _) if !mapped.is_empty() => Some(mapped),
+        (_, Some(query)) if !query.is_empty() => Some(query.to_string()),
+        _ => None,
+    }
+}
+
 impl Resolver {
     /// Build a resolver from config.
     #[must_use]
@@ -394,11 +412,20 @@ impl Resolver {
             if let Some(target) =
                 resolve_package_map(&exports, export_subpath, &self.conditions, MapKind::Exports)?
             {
-                let file = dir.join(target.strip_prefix("./").expect("validated local export"));
+                let relative = target.strip_prefix("./").expect("validated local export");
+                let (path, suffix) = crate::exports::split_target_suffix(relative);
+                let file = dir.join(path);
                 if !file.is_file() {
                     return Err(FerriteError::Resolve(format!("export target `{target}` in {name} is not an existing file; package maps do not probe extensions or directory indexes")));
                 }
-                return self.finalize_package_file(dir, &file, query, pkg.as_ref(), in_store);
+                let merged_query = merge_mapped_query(suffix, query);
+                return self.finalize_package_file(
+                    dir,
+                    &file,
+                    merged_query.as_deref(),
+                    pkg.as_ref(),
+                    in_store,
+                );
             }
             return Err(FerriteError::Resolve(format!(
                 "package `{name}` does not export `{export_subpath}`"
@@ -468,10 +495,13 @@ impl Resolver {
                     return Ok(None);
                 };
                 if let Some(relative) = target.strip_prefix("./") {
-                    let file = dir.join(relative);
+                    let (path, suffix) = crate::exports::split_target_suffix(relative);
+                    let file = dir.join(path);
                     if !file.is_file() {
                         return Err(FerriteError::Resolve(format!("import target `{target}` is not an existing file; package maps do not probe extensions or directory indexes")));
                     }
+                    let merged_query = merge_mapped_query(suffix, query);
+                    let query = merged_query.as_deref();
                     return if is_under(&file, &self.npm_store) {
                         self.finalize_npm_file(&file, &self.npm_path_to_url(&file), query)
                             .map(Some)
