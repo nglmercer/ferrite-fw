@@ -564,6 +564,7 @@ impl DevServer {
             }
         }
         let mut resolutions = BTreeMap::new();
+        let mut dependencies = module.dependencies.clone();
         for specifier in analysis
             .resolve_requires
             .iter()
@@ -581,13 +582,16 @@ impl DevServer {
                 .await
             {
                 Ok(resolved) => {
-                    let target = if resolved.external {
-                        specifier.to_string()
-                    } else if resolved.id.0.starts_with('\0') {
+                    let dependency = (!resolved.external && !resolved.id.0.starts_with('\0'))
+                        .then(|| resolved.id.0.clone());
+                    let target = if resolved.id.0.starts_with('\0') {
                         virtual_url(&resolved.id.0)
                     } else {
                         resolved.id.0
                     };
+                    if let Some(dependency) = dependency {
+                        dependencies.push(dependency);
+                    }
                     resolutions.insert(specifier.clone(), target);
                 }
                 Err(_) if caught => {}
@@ -610,7 +614,6 @@ impl DevServer {
             )?
         } else {
             let mut names = metadata.names.clone();
-            let mut dependencies = module.dependencies.clone();
             let mut visited = BTreeSet::new();
             for target in &metadata.reexports {
                 self.collect_commonjs_exports(
@@ -651,6 +654,7 @@ impl DevServer {
             has_module_syntax: true,
             commonjs: Some(metadata),
             side_effects: Some(false),
+            dependencies,
             ..module
         })
     }
