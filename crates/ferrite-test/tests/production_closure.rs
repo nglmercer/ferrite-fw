@@ -680,6 +680,27 @@ async fn asset_fragments_survive_production_emission() {
 }
 
 #[tokio::test]
+async fn first_asset_query_flag_wins_for_raw_before_url() {
+    let project = ferrite_test::TempProject::new(&[
+        (
+            "index.html",
+            "<html><body><script type='module' src='/src/main.js'></script></body></html>",
+        ),
+        (
+            "src/main.js",
+            "import text from './notes.txt?raw&url';\nglobalThis.text = text;\n",
+        ),
+        ("src/notes.txt", "hello notes"),
+    ]);
+    let mut config = project.resolve_config_mode("production");
+    config.build.minify = true;
+    ferrite::Builder::new(config, vec![])
+        .build("client")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn production_url_query_runs_resolve_file_url_with_emitted_name() {
     struct Cdn;
     #[async_trait::async_trait]
@@ -692,7 +713,10 @@ async fn production_url_query_runs_resolve_file_url_with_emitted_name() {
             _: &ferrite::plugin::PluginContext,
             request: ferrite::plugin::ResolveFileUrlRequest,
         ) -> ferrite::Result<Option<String>> {
-            Ok(Some(format!("https://cdn.example/{}", request.file_name)))
+            Ok(Some(format!(
+                "https://cdn.example/{}?sig=abc",
+                request.file_name
+            )))
         }
     }
     let project = ferrite_test::TempProject::new(&[
@@ -722,4 +746,6 @@ async fn production_url_query_runs_resolve_file_url_with_emitted_name() {
         })
         .collect();
     assert!(js.contains("https://cdn.example/assets/logo."), "{js}");
+    assert!(js.contains("?sig=abc"), "{js}");
+    assert!(!js.contains("?sig=abc?"), "{js}");
 }

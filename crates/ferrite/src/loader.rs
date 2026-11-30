@@ -211,6 +211,31 @@ impl BuildLoader {
     }
 }
 
+fn append_asset_suffix(url: &str, query: Option<&str>, fragment: Option<&str>) -> String {
+    let parsed = ModuleId::new(url);
+    let (path, existing_query, existing_fragment) = parsed.split_query_fragment();
+    let mut output = path.to_string();
+    let query = match (existing_query, query) {
+        (Some(existing), Some(extra)) if !existing.is_empty() && !extra.is_empty() => {
+            Some(format!("{existing}&{extra}"))
+        }
+        (Some(existing), _) if !existing.is_empty() => Some(existing.to_string()),
+        (_, Some(extra)) if !extra.is_empty() => Some(extra.to_string()),
+        _ => None,
+    };
+    if let Some(query) = query {
+        output.push('?');
+        output.push_str(&query);
+    }
+    if let Some(fragment) = fragment.or(existing_fragment) {
+        if !fragment.is_empty() {
+            output.push('#');
+            output.push_str(fragment);
+        }
+    }
+    output
+}
+
 #[async_trait::async_trait]
 impl ModuleLoader for BuildLoader {
     fn asset_files(&self, id: &ModuleId) -> Vec<String> {
@@ -253,20 +278,9 @@ impl ModuleLoader for BuildLoader {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "asset".to_string());
-            let mut url = self.emit_url(id, &name, bytes, env).await?;
+            let url = self.emit_url(id, &name, bytes, env).await?;
             let (_, asset_query, asset_fragment) = asset_id.split_query_fragment();
-            if let Some(asset_query) = asset_query {
-                if !asset_query.is_empty() {
-                    url.push('?');
-                    url.push_str(asset_query);
-                }
-            }
-            if let Some(asset_fragment) = asset_fragment {
-                if !asset_fragment.is_empty() {
-                    url.push('#');
-                    url.push_str(asset_fragment);
-                }
-            }
+            let url = append_asset_suffix(&url, asset_query, asset_fragment);
             return Ok(LoadedModule {
                 id: id.clone(),
                 code: ferrite_assets::asset_to_js(&url),
@@ -281,7 +295,8 @@ impl ModuleLoader for BuildLoader {
         let asset_query_target = query.and_then(|query| {
             query
                 .split('&')
-                .find(|part| matches!(*part, "worker" | "wasm" | "url"))
+                .find(|part| matches!(*part, "raw" | "url" | "inline" | "worker" | "wasm"))
+                .filter(|kind| matches!(*kind, "worker" | "wasm" | "url"))
                 .map(|kind| (kind, ModuleId::new(path)))
         });
         let worker_target = asset_query_target

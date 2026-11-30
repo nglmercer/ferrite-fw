@@ -126,6 +126,11 @@ async fn assets_raw_shim_and_direct() {
         .await
         .unwrap();
     assert!(direct.is_raw_bytes);
+    let versioned = server
+        .pipeline_module(&ModuleId::new("/src/logo.svg?v=1"), None, "client")
+        .await
+        .unwrap();
+    assert!(versioned.is_raw_bytes);
 }
 
 #[tokio::test]

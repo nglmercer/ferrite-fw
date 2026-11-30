@@ -15,8 +15,15 @@ pub(crate) fn is_direct_css_query(query: Option<&str>) -> bool {
 
 /// True when the module must be served as raw bytes.
 pub(crate) fn is_raw_asset(path: &str, module_type: &ModuleType, query: Option<&str>) -> bool {
-    if query.is_some() {
-        return false; // queries are handled as shims/transforms
+    if query.is_some_and(|query| {
+        query.split('&').any(|part| {
+            matches!(
+                part,
+                "raw" | "url" | "inline" | "worker" | "wasm" | "asset-shim"
+            )
+        })
+    }) {
+        return false; // transform queries are handled as shims
     }
     matches!(
         module_type,
