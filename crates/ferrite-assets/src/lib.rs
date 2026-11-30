@@ -3,7 +3,7 @@
 //! Handles `?raw`, `?url`, `?inline`, `?worker`, `?wasm` queries, content
 //! hashing (`logo.4ad83f.svg`), inlining limits, and JS shims for imports.
 
-use ferrite_core::Hash;
+use ferrite_core::{Hash, ModuleId};
 
 /// Asset import query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,20 +27,21 @@ impl AssetQuery {
     /// Parse the query suffix of a module id.
     #[must_use]
     pub fn from_id(id: &str) -> (String, Self) {
-        match id.split_once('?') {
-            Some((path, query)) => {
-                let kind = match query.split('&').next().unwrap_or("") {
-                    "raw" => Self::Raw,
-                    "url" => Self::Url,
-                    "inline" => Self::Inline,
-                    "worker" => Self::Worker,
-                    "wasm" => Self::Wasm,
-                    _ => Self::Auto,
-                };
-                (path.to_string(), kind)
-            }
-            None => (id.to_string(), Self::Auto),
-        }
+        let id = ModuleId::new(id);
+        let (path, query, _) = id.split_query_fragment();
+        let kind = match query.and_then(|query| {
+            query
+                .split('&')
+                .find(|part| matches!(*part, "raw" | "url" | "inline" | "worker" | "wasm"))
+        }) {
+            Some("raw") => Self::Raw,
+            Some("url") => Self::Url,
+            Some("inline") => Self::Inline,
+            Some("worker") => Self::Worker,
+            Some("wasm") => Self::Wasm,
+            _ => Self::Auto,
+        };
+        (path.to_string(), kind)
     }
 }
 
@@ -164,6 +165,10 @@ mod tests {
         assert_eq!(
             AssetQuery::from_id("./a.bin"),
             ("./a.bin".to_string(), AssetQuery::Auto)
+        );
+        assert_eq!(
+            AssetQuery::from_id("./a.svg?x=1&url#icon"),
+            ("./a.svg".to_string(), AssetQuery::Url)
         );
     }
 

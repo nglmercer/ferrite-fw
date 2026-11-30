@@ -65,13 +65,13 @@ pub(crate) fn unvirtualize(id: &ModuleId) -> std::borrow::Cow<'_, ModuleId> {
 
 /// True when an imported URL should go through the `?asset-shim` path.
 pub(crate) fn should_shim_asset(url: &str) -> bool {
-    let (path, query) = url
-        .split_once('?')
-        .map_or((url, None), |(path, query)| (path, Some(query)));
-    if query
-        .and_then(|query| query.split('&').next())
-        .is_some_and(|kind| matches!(kind, "raw" | "url" | "inline" | "worker" | "wasm"))
-    {
+    let id = ModuleId::new(url);
+    let (path, query, _) = id.split_query_fragment();
+    if query.is_some_and(|query| {
+        query
+            .split('&')
+            .any(|kind| matches!(kind, "raw" | "url" | "inline" | "worker" | "wasm"))
+    }) {
         return false;
     }
     matches!(ModuleType::from_path(path), ModuleType::Asset) || is_binary_extension(path)
@@ -203,7 +203,8 @@ pub fn default_compiler() -> Arc<dyn JsCompiler> {
 /// Numeric `t` is reserved for the dev client's import cache busting.
 /// Resource query flags and their order remain part of module identity.
 pub(crate) fn strip_hmr_timestamp(id: &ferrite_core::ModuleId) -> ferrite_core::ModuleId {
-    let (path, Some(query)) = id.split_query() else {
+    let (path, query, fragment) = id.split_query_fragment();
+    let Some(query) = query else {
         return id.clone();
     };
     let retained: Vec<_> = query
@@ -217,11 +218,16 @@ pub(crate) fn strip_hmr_timestamp(id: &ferrite_core::ModuleId) -> ferrite_core::
     if retained.len() == query.split('&').count() {
         return id.clone();
     }
-    ferrite_core::ModuleId::new(if retained.is_empty() {
+    let mut stripped = if retained.is_empty() {
         path.to_string()
     } else {
         format!("{path}?{}", retained.join("&"))
-    })
+    };
+    if let Some(fragment) = fragment {
+        stripped.push('#');
+        stripped.push_str(fragment);
+    }
+    ferrite_core::ModuleId::new(stripped)
 }
 
 #[cfg(test)]
@@ -239,6 +245,8 @@ mod timestamp_tests {
             ("/dep.js?t=other", "/dep.js?t=other"),
             ("/dep.js?t=", "/dep.js?t="),
             ("/dep.js?target=123", "/dep.js?target=123"),
+            ("/dep.js?raw&t=123#icon", "/dep.js?raw#icon"),
+            ("/dep.js?t=123#icon", "/dep.js#icon"),
         ] {
             assert_eq!(
                 super::strip_hmr_timestamp(&ferrite_core::ModuleId::new(input)).0,

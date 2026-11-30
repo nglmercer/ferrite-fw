@@ -96,13 +96,15 @@ impl DevServer {
             )));
         }
         let resolved_id = resolved.id.clone();
-        let (path_part, query) = resolved_id.split_query();
+        let (path_part, query, _) = resolved_id.split_query_fragment();
         if path_part.ends_with(".node") {
             return Err(FerriteError::Resolve(format!("native addon {path_part} is unavailable in the browser/embedded pipeline; use an explicitly configured Node runtime")));
         }
         // 2. Asset-shim requests (`?asset-shim` appended by import rewriting).
-        if query.is_some_and(|q| q.starts_with("asset-shim")) {
-            let plain = path_part.to_string();
+        if query.is_some_and(|q| q.split('&').any(|part| part == "asset-shim")) {
+            let plain = resolved_id
+                .without_query_flag("asset-shim")
+                .map_or_else(|| path_part.to_string(), |id| id.0);
             return self.record_query_resource(
                 PipelineModule::code_only(resolved_id.clone(), asset_to_js(&plain), ModuleType::Js),
                 env,
