@@ -259,22 +259,6 @@ fn prepare_module_script(
             body: String::new(),
         });
     }
-    for token in [
-        "$state",
-        "$derived",
-        "$effect",
-        "$props",
-        "$bindable",
-        "$inspect",
-        "$host",
-    ] {
-        if raw.contains(token) {
-            return Err(FerriteError::Build(format!(
-                "{}: rune `{token}` in module scripts is not yet supported by the Rust-native Svelte compiler",
-                filename.display()
-            )));
-        }
-    }
     let stripped = strip_typescript(raw.to_string(), typescript, filename)?;
     let allocator = oxc_allocator::Allocator::default();
     let parsed =
@@ -285,6 +269,38 @@ fn prepare_module_script(
             filename.display()
         )));
     }
+    #[derive(Default)]
+    struct ModuleRuneCollector {
+        found: Option<String>,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for ModuleRuneCollector {
+        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            if let oxc_ast::ast::Expression::Identifier(identifier) = &call.callee {
+                if matches!(
+                    identifier.name.as_str(),
+                    "$state"
+                        | "$derived"
+                        | "$effect"
+                        | "$props"
+                        | "$bindable"
+                        | "$inspect"
+                        | "$host"
+                ) {
+                    self.found = Some(identifier.name.to_string());
+                }
+            }
+            oxc_ast_visit::walk::walk_call_expression(self, call);
+        }
+    }
+    let mut runes = ModuleRuneCollector::default();
+    runes.visit_program(&parsed.program);
+    if let Some(token) = runes.found {
+        return Err(FerriteError::Build(format!(
+            "{}: rune `{token}` in module scripts is not yet supported by the Rust-native Svelte compiler",
+            filename.display()
+        )));
+    }
+
     let mut imports = String::new();
     let mut removals = Vec::new();
     for statement in parsed.program.body.iter() {
@@ -371,6 +387,8 @@ fn prepare_script(
         start: usize,
         open: usize,
         close: usize,
+        inner_start: usize,
+        inner_end: usize,
         name: String,
         proxied: bool,
         derived: bool,
@@ -425,10 +443,18 @@ fn prepare_script(
                     )));
                 }
                 let proxied = !derived && !call.arguments.is_empty();
+                let (inner_start, inner_end) = if let Some(argument) = call.arguments.first() {
+                    let span = argument.span();
+                    (span.start as usize, span.end as usize)
+                } else {
+                    (open + 1, close)
+                };
                 accepted.push(AcceptedStateCall {
                     start: callee.span.start as usize,
                     open,
                     close,
+                    inner_start,
+                    inner_end,
                     name: binding.name.to_string(),
                     proxied,
                     derived,
@@ -461,14 +487,14 @@ fn prepare_script(
     let mut cursor = 0;
     let mut derived_vars = BTreeSet::new();
     for call in accepted {
-        let inner = &stripped[call.open + 1..call.close];
+        let inner = &stripped[call.inner_start..call.inner_end];
         client.push_str(&stripped[cursor..call.start]);
         server.push_str(&stripped[cursor..call.start]);
         if call.derived {
             derived_vars.insert(call.name.clone());
-            client.push_str("$.derived(() => ");
+            client.push_str("$.derived(() => (");
             client.push_str(inner);
-            client.push(')');
+            client.push_str("))");
             server.push('(');
             server.push_str(inner);
             server.push(')');
@@ -3120,7 +3146,7 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         )
         .unwrap();
         assert!(
-            client.code.contains("$.derived(() => $.get(count) * 2)"),
+            client.code.contains("$.derived(() => ($.get(count) * 2))"),
             "{}",
             client.code
         );
@@ -3145,5 +3171,43 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         .unwrap_err()
         .to_string();
         assert!(error.contains("read-only"), "{error}");
+    }
+    #[test]
+    fn derived_objects_and_trailing_commas_compile() {
+        let source = "<script>let obj = $derived({ value: 1 },);</script><p>{obj.value}</p>";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            client.code.contains("$.derived(() => ({ value: 1 }))"),
+            "{}",
+            client.code
+        );
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(
+            server.code.contains("let obj = ({ value: 1 })"),
+            "{}",
+            server.code
+        );
+    }
+    #[test]
+    fn module_script_rune_mentions_in_strings_do_not_fail() {
+        let source =
+            "<script module>export const text = '$state is not used';</script><p>{text}</p>";
+        let result = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        );
+        assert!(
+            result.is_ok(),
+            "{}",
+            result.err().map(|e| e.to_string()).unwrap_or_default()
+        );
     }
 }
