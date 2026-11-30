@@ -49,7 +49,7 @@ pub(crate) async fn create(args: CreateArgs) -> ferrite::Result<()> {
         Some("node") if matches!(framework, "vue" | "svelte") => {
             profile.compiler_host = "node";
         }
-        Some("rust") if framework == "vue" => {
+        Some("rust") if matches!(framework, "vue" | "svelte") => {
             profile.compiler_host = "rust";
         }
         Some(host) => {

@@ -157,6 +157,14 @@ pub const SVELTE_NODE: CompilerProfile = CompilerProfile {
     requires_explicit_enable: true,
     conformance_fixture: "compiler_host::actual_project_matched_compilers_client_server_and_runes",
 };
+pub const SVELTE_RUST: CompilerProfile = CompilerProfile {
+    host: "rust",
+    framework_version: "5.39.6",
+    client: Support::Experimental,
+    server: Support::Experimental,
+    requires_explicit_enable: true,
+    conformance_fixture: "native_svelte::compiles_scaffold_client_without_javascript_runtime",
+};
 pub const SVELTE_EMBEDDED: CompilerProfile = CompilerProfile {
     host: "embedded",
     framework_version: "5.39.6",
@@ -215,7 +223,7 @@ pub const FRAMEWORKS: &[FrameworkDescriptor] = &[
         name: "svelte",
         extensions: &["svelte", "svelte.js", "svelte.ts"],
         template_variants: crate::scaffold::SVELTE_TEMPLATES,
-        compiler_profiles: &[SVELTE_EMBEDDED, SVELTE_NODE],
+        compiler_profiles: &[SVELTE_EMBEDDED, SVELTE_RUST, SVELTE_NODE],
         compiler_package: Some("svelte/compiler"),
         client: Support::Experimental,
         ssr: Support::Experimental,

@@ -13,7 +13,7 @@ does not yet mean every framework profile satisfies that requirement.
 | Vue 3.5.22 | Official browser compiler embedded in rquickjs | No for the default embedded host | Experimental operational Rust-only profile; explicit Node remains a transitional fallback |
 | Svelte 5.39.6 | Official self-contained compiler embedded in rquickjs | No for the default embedded host | Experimental operational Rust-only profile; explicit Node remains a transitional fallback |
 
-`framework.compiler_host = "rust"` is an experimental opt-in for Vue that compiles through the Rust-native Verter pipeline without QuickJS or an embedded JavaScript compiler. It currently has reduced external type-analysis parity and does not support Svelte.
+`framework.compiler_host = "rust"` is an experimental opt-in that compiles without QuickJS or an embedded JavaScript compiler. Vue uses the Rust-native Verter pipeline and currently has reduced external type-analysis parity. Svelte uses Ferrite's initial in-repo Rust compiler: it is a deliberately small Svelte 5 subset covering static HTML, text interpolation, dynamic attributes, event-handler expressions, simple scoped CSS selectors, component/module scripts, component-script utility imports, and top-level `$state`/`$derived` declarations including script-side reads/writes. Unsupported Svelte constructs fail explicitly. The subset does not yet implement component composition, blocks (`if`/`each`/`await`), style directives, runes in module scripts, `$derived.by` and most other runes, official HMR state preservation, source maps, or full whitespace/hydration parity; component updates currently fall back to normal module invalidation/reload behavior rather than the incorrect shallow self-accepting HMR boundary.
 
 The SSR embedded runtime remains separate from framework compilation. Vue 3.5.22
 and Svelte 5.39.6 use the same embedded runtime technology for their official
@@ -56,7 +56,7 @@ The profile is a stronger baseline, not final production proof. Vue and Svelte
 are operational Rust-only through embedded official compilers, but those are
 embedded JavaScript runtimes rather than Rust-native compilers; type dependency
 edge cases, Rust-native compiler replacement and cross-platform release matrices
-require continued acceptance before the full production claim is complete.
+require continued acceptance before the full production claim is complete. Rust-native Svelte is an explicit subset and is not yet a full compiler replacement.
 
 ## Performance smoke budgets
 
