@@ -134,37 +134,18 @@ one regression fixture for every verified row.
 
 #### Vue
 
-Implement a Rust-owned Vue SFC compiler pipeline behind the existing framework
-compiler abstraction:
+Use existing maintained compiler implementations rather than a Ferrite-owned compiler rewrite:
 
-1. SFC parser: blocks, attributes, custom blocks, source ranges and diagnostics.
-2. Script analysis: normal/script-setup merging, imports, bindings, props,
-   emits, exposes, slots, types and macro semantics.
-3. Template compiler: AST, directives, slots, async components, caching hints,
-   hydration metadata and SSR/client codegen.
-4. Style compiler: scoped selectors, CSS modules, CSS variables, preprocessors,
-   ordering and source maps.
-5. HMR metadata: component identity, rerender/reload boundaries and state/reset
-   contracts.
-
-Evaluate existing Rust crates before writing new parsers/codegen. If an
-embedded official JavaScript compiler is used temporarily, it must run inside
-the embedded Rust runtime as a versioned, pure-computation payload with fixed
-inputs/outputs, cache identity and provenance. That bridge is a milestone, not
-final Rust-native completion.
+1. Keep the official Vue SFC compiler embedded in the rquickjs runtime as the production-compatible default, with versioned payload provenance, cache identity and no external Node requirement.
+2. Evaluate and harden the community Rust Verter pipeline behind `compiler_host = "rust"` as an experimental opt-in.
+3. Promote Verter only after parity evidence covers SFC parsing, script setup/types, template directives, slots/hydration, scoped CSS/CSS modules, source maps and HMR semantics.
+4. Report the active host through `ferrite inspect` so operational claims distinguish official-embedded from experimental Rust-native compilation.
 
 #### Svelte
 
-Implement the same staged replacement for Svelte 5:
+Use the official self-contained Svelte compiler embedded in the rquickjs runtime. Do not implement a Ferrite-owned Svelte compiler: there is currently no mature, correct Rust-native Svelte compiler/library suitable as a production replacement. Reassess community compilers only if one becomes maintained and demonstrates correct client/SSR/hydration output.
 
-1. Component parser and instance/module script separation.
-2. Runes/state/derived/effect analysis and JavaScript transformations.
-3. Template compilation for client and SSR output.
-4. Style scoping, unused selector diagnostics and source maps.
-5. Component resources, snippets, hydration and state/reset HMR contracts.
-
-Pin one framework version at a time. Do not advertise version ranges until the
-acceptance matrix passes for each version.
+Pin one framework version at a time. Do not advertise version ranges until the acceptance matrix passes for each version.
 
 **Exit gate:** generated React/Vue/Svelte JS and TypeScript applications run
 `create`, `dev`, `build`, `ssr` and `preview` with no Node executable present,
@@ -267,12 +248,12 @@ smoke matrix on its target OS/architecture.
 2. **Remove fixture network flakes** so acceptance results are trustworthy.
 3. **Finish React Refresh**, because React already has a native compiler path
    and the remaining work is incremental.
-4. **Create the compiler abstraction boundary** required for Vue/Svelte native
-   replacement while preserving current diagnostics and cache identity.
-5. **Implement Vue SFC compilation first**, because Vue is already designated
-   the first complete framework profile in the completion plan.
-6. **Implement Svelte compilation second**, focusing initially on the pinned
-   Svelte 5.39.6 generated-application matrix.
+4. **Preserve the compiler abstraction boundary** while using maintained
+   official/community implementations and current diagnostics/cache identity.
+5. **Harden embedded official Vue/Svelte compilation first**, because that is
+   the production-compatible path today.
+6. **Evaluate Verter for Vue as an experimental community implementation**;
+   do not write an in-repo Svelte compiler.
 7. **Close production correctness gaps** in parallel after compiler output is
    stable enough to avoid repeated fixture rewrites.
 8. **Expand SSR/islands/streaming and cross-platform acceptance** only after
@@ -293,8 +274,9 @@ The first coding PR after this plan should be small and verifiable:
   invoked;
 - expose compiler-host usage in `ferrite inspect` so the profile can prove
   whether `native`, embedded or external compilation was used;
-- document the exact transitional/final compiler choice for Vue and Svelte
-  before writing large compiler implementations.
+- document the exact transitional/final compiler choice for Vue and Svelte:
+  official embedded compilers by default, with community Rust implementations
+  only where parity is demonstrated.
 
 ## Non-goals until the core matrix is green
 
