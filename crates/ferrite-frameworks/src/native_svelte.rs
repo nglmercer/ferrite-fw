@@ -103,11 +103,19 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
     let error = |message: String| FerriteError::Build(format!("{}: {message}", filename.display()));
     let root_ast = svelte_syntax::parse_modern_root(&request.source)
         .map_err(|parse_error| error(format!("Svelte parse error: {parse_error}")))?;
-    if root_ast.module.is_some() {
-        return Err(error(
-            "module scripts are not yet supported by the Rust-native Svelte compiler".into(),
-        ));
-    }
+    let module_raw = root_ast
+        .module
+        .as_ref()
+        .map(|script| request.source[script.content_start..script.content_end].to_string())
+        .unwrap_or_default();
+    let module_is_ts = root_ast.module.as_ref().is_some_and(|script| {
+        script.attributes.iter().any(|attribute| match attribute {
+            Attribute::Attribute(named) => {
+                &*named.name == "lang" && attribute_text(&named.value).as_deref() == Some("ts")
+            }
+            _ => false,
+        })
+    });
     let script_raw = root_ast
         .instance
         .as_ref()
@@ -157,6 +165,7 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
         &filename,
         matches!(request.target, crate::compiler_host::CompileTarget::Server),
     )?;
+    let module_script = prepare_module_script(&module_raw, module_is_ts, &filename)?;
     let state_vars = script.state_vars.clone();
     let proxied_states = script.proxied_states.clone();
     let server = matches!(request.target, crate::compiler_host::CompileTarget::Server);
@@ -170,8 +179,10 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
         )
         .map_err(error)?;
         format!(
-            "import * as $ from 'svelte/internal/server';\n{}\nexport default function ($$renderer) {{\n{}\n\t$$renderer.push(`{}`);\n}}\n",
+            "import * as $ from 'svelte/internal/server';\n{}{}\n{}\nexport default function ($$renderer) {{\n{}\n\t$$renderer.push(`{}`);\n}}\n",
+            module_script.imports,
             script.server_imports,
+            module_script.body,
             indent(&script.server),
             body
         )
@@ -190,8 +201,13 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
             return Err(error("component template is empty".into()));
         }
         let mut output = String::from("import 'svelte/internal/disclose-version';\nimport * as $ from 'svelte/internal/client';\n");
+        output.push_str(&module_script.imports);
         output.push_str(&script.client_imports);
         output.push('\n');
+        output.push_str(&module_script.body);
+        if !module_script.body.trim().is_empty() {
+            output.push('\n');
+        }
         output.push_str(&format!(
             "var $$root = $.from_html(`{}`, 1);\n\n",
             escape_template(&template)
@@ -224,6 +240,67 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
             "ferrite-native-svelte/0.1 subset svelte/{supported}",
             supported = crate::registry::SVELTE_NODE.framework_version
         ),
+    })
+}
+
+struct PreparedModuleScript {
+    imports: String,
+    body: String,
+}
+
+fn prepare_module_script(
+    raw: &str,
+    typescript: bool,
+    filename: &Path,
+) -> Result<PreparedModuleScript> {
+    if raw.trim().is_empty() {
+        return Ok(PreparedModuleScript {
+            imports: String::new(),
+            body: String::new(),
+        });
+    }
+    for token in [
+        "$state",
+        "$derived",
+        "$effect",
+        "$props",
+        "$bindable",
+        "$inspect",
+        "$host",
+    ] {
+        if raw.contains(token) {
+            return Err(FerriteError::Build(format!(
+                "{}: rune `{token}` in module scripts is not yet supported by the Rust-native Svelte compiler",
+                filename.display()
+            )));
+        }
+    }
+    let stripped = strip_typescript(raw.to_string(), typescript, filename)?;
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed =
+        oxc_parser::Parser::new(&allocator, &stripped, oxc_span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(FerriteError::Build(format!(
+            "{}: module script is not valid JavaScript after TypeScript stripping",
+            filename.display()
+        )));
+    }
+    let mut imports = String::new();
+    let mut removals = Vec::new();
+    for statement in parsed.program.body.iter() {
+        if let oxc_ast::ast::Statement::ImportDeclaration(import) = statement {
+            removals.push((import.span.start as usize, import.span.end as usize));
+            imports.push_str(&stripped[import.span.start as usize..import.span.end as usize]);
+            imports.push('\n');
+        }
+    }
+    let mut body = stripped;
+    for (start, end) in removals.into_iter().rev() {
+        body.replace_range(start..end, "");
+    }
+    Ok(PreparedModuleScript {
+        imports,
+        body: body.trim().to_string(),
     })
 }
 
@@ -2915,6 +2992,28 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         .unwrap();
         assert!(
             server.code.contains("$.attr_style(style)"),
+            "{}",
+            server.code
+        );
+    }
+    #[test]
+    fn module_scripts_are_emitted_outside_component() {
+        let source = "<script module>export const answer = 42;</script><script>let count = $state(answer);</script><p>{count}</p>";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        let export_pos = client.code.find("export const answer").unwrap();
+        let component_pos = client.code.find("export default function").unwrap();
+        assert!(export_pos < component_pos, "{}", client.code);
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(
+            server.code.contains("export const answer = 42"),
             "{}",
             server.code
         );
