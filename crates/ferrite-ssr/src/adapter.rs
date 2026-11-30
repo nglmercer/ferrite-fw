@@ -288,32 +288,114 @@ fn rewrite_relative_preloads(files: &[String], depth: usize) -> Vec<String> {
         .collect()
 }
 
-fn rewrite_relative_shell_urls(shell: &str, depth: usize) -> String {
-    let mut output = shell.to_string();
-    for (prefix, quote) in [
-        ("src=\"", '"'),
-        ("href=\"", '"'),
-        ("src='", '\''),
-        ("href='", '\''),
-    ] {
-        let mut rewritten = String::with_capacity(output.len());
-        let mut remaining = output.as_str();
-        while let Some(offset) = remaining.find(prefix) {
-            let value_start = offset + prefix.len();
-            rewritten.push_str(&remaining[..value_start]);
-            let tail = &remaining[value_start..];
-            let Some(end) = tail.find(quote) else {
-                rewritten.push_str(tail);
-                remaining = "";
-                break;
-            };
-            let value = &tail[..end];
-            rewritten.push_str(&rewrite_relative_url(value, depth));
-            remaining = &tail[end..];
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, byte) in tag.bytes().enumerate().skip(1) {
+        if let Some(expected) = quote {
+            if byte == expected {
+                quote = None;
+            }
+        } else if matches!(byte, b'"' | b'\'') {
+            quote = Some(byte);
+        } else if byte == b'>' {
+            return Some(index);
         }
-        rewritten.push_str(remaining);
-        output = rewritten;
     }
+    None
+}
+
+fn ascii_eq_prefix(bytes: &[u8], index: usize, name: &str) -> bool {
+    bytes
+        .get(index..index + name.len())
+        .is_some_and(|value| value.eq_ignore_ascii_case(name.as_bytes()))
+}
+
+fn attribute_at(bytes: &[u8], index: usize) -> Option<usize> {
+    for name in ["src", "href"] {
+        if ascii_eq_prefix(bytes, index, name) {
+            let mut end = index + name.len();
+            while bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+                end += 1;
+            }
+            if bytes.get(end) == Some(&b'=') {
+                return Some(end + 1);
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_tag_urls(tag: &str, depth: usize) -> String {
+    let bytes = tag.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_whitespace() {
+            let mut attribute = index;
+            while bytes.get(attribute).is_some_and(u8::is_ascii_whitespace) {
+                attribute += 1;
+            }
+            if let Some(value_start) = attribute_at(bytes, attribute) {
+                output.extend_from_slice(&bytes[index..value_start]);
+                index = value_start;
+                while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+                    output.push(bytes[index]);
+                    index += 1;
+                }
+                let (end, quoted) = match bytes.get(index) {
+                    Some(b'"' | b'\'') => {
+                        let quote = bytes[index];
+                        output.push(quote);
+                        index += 1;
+                        let end = bytes[index..]
+                            .iter()
+                            .position(|byte| *byte == quote)
+                            .map(|offset| index + offset)
+                            .unwrap_or(bytes.len());
+                        (end, true)
+                    }
+                    _ => {
+                        let end = bytes[index..]
+                            .iter()
+                            .position(|byte| byte.is_ascii_whitespace() || *byte == b'>')
+                            .map(|offset| index + offset)
+                            .unwrap_or(bytes.len());
+                        (end, false)
+                    }
+                };
+                if let Ok(value) = std::str::from_utf8(&bytes[index..end]) {
+                    output.extend_from_slice(rewrite_relative_url(value, depth).as_bytes());
+                } else {
+                    output.extend_from_slice(&bytes[index..end]);
+                }
+                index = end;
+                if quoted {
+                    continue;
+                }
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(output).expect("rewritten HTML attribute remains UTF-8")
+}
+
+fn rewrite_relative_shell_urls(shell: &str, depth: usize) -> String {
+    let mut output = String::with_capacity(shell.len());
+    let mut remaining = shell;
+    while let Some(start) = remaining.find('<') {
+        output.push_str(&remaining[..start]);
+        let tag = &remaining[start..];
+        let Some(end) = tag_end(tag) else {
+            output.push_str(tag);
+            return output;
+        };
+        let tag_text = &tag[..=end];
+        output.push_str(&rewrite_tag_urls(tag_text, depth));
+        remaining = &tag[end + 1..];
+    }
+    output.push_str(remaining);
     output
 }
 
@@ -592,7 +674,7 @@ mod rquickjs_tests {
             Arc::new(ferrite_runtime::quickjs::QuickJsRuntime::with_defaults());
         let adapter = JsSsrAdapter::new_graph(runtime, graph)
             .unwrap()
-            .with_shell("<head></head><body><script src='./assets/app.js'></script><!--ssr-outlet--></body>")
+            .with_shell("<head></head><body><script src='./assets/app.js'></script><img src=./assets/icon.png><!--ssr-outlet--></body>")
             .with_relative_base_assets(true);
         let response = adapter
             .render(
@@ -613,6 +695,7 @@ mod rquickjs_tests {
             panic!("expected full body");
         };
         assert!(html.contains("src='../assets/app.js'"), "{html}");
+        assert!(html.contains("src=../assets/icon.png"), "{html}");
         assert!(
             html.contains("href=\"../ssr-assets/assets/app.css\""),
             "{html}"
