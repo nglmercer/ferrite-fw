@@ -145,7 +145,7 @@ impl<'a> Visit<'a> for Analyzer<'_> {
             if let Expression::Identifier(identifier) = call.callee.without_parentheses() {
                 self.allowed_require.insert(identifier.span.start as usize);
             }
-            if call.optional || call.arguments.len() != 1 {
+            if call.arguments.len() != 1 {
                 self.analysis.unsupported.push((
                     call.span.start as usize,
                     "require needs exactly one static string argument".into(),
@@ -165,7 +165,7 @@ impl<'a> Visit<'a> for Analyzer<'_> {
                     .static_property_name()
                     .is_some_and(|name| name == "require")
         }) {
-            if call.optional || call.arguments.len() != 1 {
+            if call.arguments.len() != 1 {
                 self.analysis.unsupported.push((
                     call.span.start as usize,
                     "module.require needs exactly one static string argument".into(),
@@ -404,6 +404,9 @@ mod tests {
         const a = require /* space */ ('./a');
         const b = require('\x2e/b');
         const c = module.require('./c');
+        const optionalAccess = module?.require('./optional-access');
+        const optionalCall = module.require?.('./optional-call');
+        const optionalDirect = require?.('./optional-direct');
         exports.answer = a;
         module['exports']['hyphen-name'] = b;
         Object.defineProperty(exports, 'getter', { get() { return 1; } });
@@ -413,7 +416,14 @@ mod tests {
         let facts = analyze_commonjs("/fixture.cjs", source).unwrap();
         assert_eq!(
             facts.requires,
-            BTreeSet::from(["./a".into(), "./b".into(), "./c".into()])
+            BTreeSet::from([
+                "./a".into(),
+                "./b".into(),
+                "./c".into(),
+                "./optional-access".into(),
+                "./optional-call".into(),
+                "./optional-direct".into(),
+            ])
         );
         assert_eq!(
             facts.named_exports,
