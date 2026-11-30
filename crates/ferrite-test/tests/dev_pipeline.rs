@@ -126,6 +126,46 @@ async fn assets_raw_shim_and_direct() {
         .await
         .unwrap();
     assert!(direct.is_raw_bytes);
+    let versioned = server
+        .pipeline_module(&ModuleId::new("/src/logo.svg?v=1"), None, "client")
+        .await
+        .unwrap();
+    assert!(versioned.is_raw_bytes);
+    let response = server.transform_request("/src/logo.svg?v=1").await.unwrap();
+    assert!(
+        response.content_type.starts_with("image/svg"),
+        "{response:?}"
+    );
+}
+
+#[tokio::test]
+async fn asset_fragments_survive_import_rewrite_and_shim() {
+    let project = TempProject::new(&[
+        ("src/logo.svg", "<svg></svg>"),
+        (
+            "src/main.ts",
+            "import logo from \"./logo.svg#icon\";\nconsole.log(logo);\n",
+        ),
+    ]);
+    let server = dev_server(&project).await;
+    let main = server
+        .pipeline_module(&ModuleId::new("/src/main.ts"), None, "client")
+        .await
+        .unwrap();
+    assert!(
+        main.code.contains("/src/logo.svg?asset-shim#icon"),
+        "{}",
+        main.code
+    );
+    let shim = server
+        .pipeline_module(
+            &ModuleId::new("/src/logo.svg?asset-shim#icon"),
+            None,
+            "client",
+        )
+        .await
+        .unwrap();
+    assert!(shim.code.contains("/src/logo.svg#icon"), "{}", shim.code);
 }
 
 // --- CSS ----------------------------------------------------------------------------

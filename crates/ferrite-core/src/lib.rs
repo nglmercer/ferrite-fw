@@ -189,13 +189,80 @@ impl ModuleId {
         self.0.starts_with("/@npm/")
     }
 
-    /// Split off the `?query` suffix, if any.
+    /// Split off the `?query` suffix, if any. Fragments are not part of the
+    /// filesystem path or query; use [`Self::split_query_fragment`] when they
+    /// are part of module identity.
     #[must_use]
     pub fn split_query(&self) -> (&str, Option<&str>) {
-        match self.0.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (self.0.as_str(), None),
+        let (path, query, _) = self.split_query_fragment();
+        (path, query)
+    }
+
+    /// Split a module URL into filesystem path, query (without `?`) and
+    /// fragment (without `#`). The fragment remains part of module identity
+    /// but is never sent in HTTP requests or used as a filename.
+    #[must_use]
+    pub fn split_query_fragment(&self) -> (&str, Option<&str>, Option<&str>) {
+        let query_at = self.0.find('?');
+        let fragment_at = self.0.find('#');
+        let path_end = [query_at, fragment_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(self.0.len());
+        let query = query_at
+            .filter(|index| fragment_at.is_none_or(|fragment| *index < fragment))
+            .map(|index| {
+                let end = fragment_at.unwrap_or(self.0.len());
+                &self.0[index + 1..end]
+            });
+        let fragment = fragment_at.map(|index| &self.0[index + 1..]);
+        (&self.0[..path_end], query, fragment)
+    }
+
+    /// Add a bare query flag while preserving any fragment. Existing query
+    /// parameters retain their order and the flag is appended.
+    #[must_use]
+    pub fn with_query_flag(&self, flag: &str) -> Self {
+        let (path, query, fragment) = self.split_query_fragment();
+        let mut parts: Vec<_> = query
+            .unwrap_or_default()
+            .split('&')
+            .filter(|part| !part.is_empty())
+            .collect();
+        if parts.iter().any(|part| part == &flag) {
+            return self.clone();
         }
+        parts.push(flag);
+        let mut id = format!("{path}?{}", parts.join("&"));
+        if let Some(fragment) = fragment {
+            id.push('#');
+            id.push_str(fragment);
+        }
+        Self::new(id)
+    }
+
+    /// Remove one bare query flag while preserving unrelated query parameters
+    /// and the fragment. Returns `None` when the flag is absent.
+    #[must_use]
+    pub fn without_query_flag(&self, flag: &str) -> Option<Self> {
+        let (path, query, fragment) = self.split_query_fragment();
+        let query = query?;
+        let parts: Vec<_> = query.split('&').filter(|part| !part.is_empty()).collect();
+        if !parts.iter().any(|part| part == &flag) {
+            return None;
+        }
+        let retained: Vec<_> = parts.into_iter().filter(|part| *part != flag).collect();
+        let mut id = if retained.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{}", retained.join("&"))
+        };
+        if let Some(fragment) = fragment {
+            id.push('#');
+            id.push_str(fragment);
+        }
+        Some(Self::new(id))
     }
 }
 
@@ -245,7 +312,7 @@ impl ModuleType {
     #[must_use]
     pub fn from_path(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_string_lossy();
-        let path = path.split('?').next().unwrap_or(&path);
+        let path = path.split(['?', '#']).next().unwrap_or(&path);
         if path.ends_with(".module.css") || path.ends_with(".css") {
             Self::Css
         } else if path.ends_with(".tsx") {
@@ -714,6 +781,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn module_id_url_suffixes() {
+        let id = ModuleId::new("/a.svg?x=1&asset-shim#icon");
+        assert_eq!(
+            id.split_query_fragment(),
+            ("/a.svg", Some("x=1&asset-shim"), Some("icon"))
+        );
+        assert_eq!(id.split_query(), ("/a.svg", Some("x=1&asset-shim")));
+        assert_eq!(
+            id.with_query_flag("t=1").0,
+            "/a.svg?x=1&asset-shim&t=1#icon"
+        );
+        assert_eq!(
+            id.without_query_flag("asset-shim").unwrap().0,
+            "/a.svg?x=1#icon"
+        );
+        assert_eq!(ModuleType::from_path("/a.svg#icon"), ModuleType::Asset);
+    }
 
     #[test]
     fn module_type_from_path() {

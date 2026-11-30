@@ -14,14 +14,21 @@ pub(crate) fn is_direct_css_query(query: Option<&str>) -> bool {
 }
 
 /// True when the module must be served as raw bytes.
-pub(crate) fn is_raw_asset(path: &str, module_type: &ModuleType, query: Option<&str>) -> bool {
-    if query.is_some() {
-        return false; // queries are handled as shims/transforms
+pub(crate) fn is_raw_asset(_path: &str, module_type: &ModuleType, query: Option<&str>) -> bool {
+    if query.is_some_and(|query| {
+        query.split('&').any(|part| {
+            matches!(
+                part,
+                "raw" | "url" | "inline" | "worker" | "wasm" | "asset-shim"
+            )
+        })
+    }) {
+        return false; // transform queries are handled as shims
     }
     matches!(
         module_type,
         ModuleType::Asset | ModuleType::Wasm | ModuleType::Data
-    ) || is_binary_extension(path)
+    )
 }
 
 /// True for binary extensions served verbatim.
@@ -65,13 +72,13 @@ pub(crate) fn unvirtualize(id: &ModuleId) -> std::borrow::Cow<'_, ModuleId> {
 
 /// True when an imported URL should go through the `?asset-shim` path.
 pub(crate) fn should_shim_asset(url: &str) -> bool {
-    let (path, query) = url
-        .split_once('?')
-        .map_or((url, None), |(path, query)| (path, Some(query)));
-    if query
-        .and_then(|query| query.split('&').next())
-        .is_some_and(|kind| matches!(kind, "raw" | "url" | "inline" | "worker" | "wasm"))
-    {
+    let id = ModuleId::new(url);
+    let (path, query, _) = id.split_query_fragment();
+    if query.is_some_and(|query| {
+        query
+            .split('&')
+            .any(|kind| matches!(kind, "raw" | "url" | "inline" | "worker" | "wasm"))
+    }) {
         return false;
     }
     matches!(ModuleType::from_path(path), ModuleType::Asset) || is_binary_extension(path)
@@ -165,7 +172,8 @@ pub(crate) fn rewrite_link_direct(html: &str) -> String {
             let (pre, href, post) = (&captures[1], &captures[2], &captures[3]);
             let is_stylesheet = pre.contains("stylesheet") || post.contains("stylesheet");
             if is_stylesheet && !href.contains('?') && !href.starts_with("http") {
-                format!("<link{pre}href=\"{href}?direct\"{post}>")
+                let href = ModuleId::new(href).with_query_flag("direct").0;
+                format!("<link{pre}href=\"{href}\"{post}>")
             } else {
                 captures[0].to_string()
             }
@@ -203,7 +211,8 @@ pub fn default_compiler() -> Arc<dyn JsCompiler> {
 /// Numeric `t` is reserved for the dev client's import cache busting.
 /// Resource query flags and their order remain part of module identity.
 pub(crate) fn strip_hmr_timestamp(id: &ferrite_core::ModuleId) -> ferrite_core::ModuleId {
-    let (path, Some(query)) = id.split_query() else {
+    let (path, query, fragment) = id.split_query_fragment();
+    let Some(query) = query else {
         return id.clone();
     };
     let retained: Vec<_> = query
@@ -217,11 +226,16 @@ pub(crate) fn strip_hmr_timestamp(id: &ferrite_core::ModuleId) -> ferrite_core::
     if retained.len() == query.split('&').count() {
         return id.clone();
     }
-    ferrite_core::ModuleId::new(if retained.is_empty() {
+    let mut stripped = if retained.is_empty() {
         path.to_string()
     } else {
         format!("{path}?{}", retained.join("&"))
-    })
+    };
+    if let Some(fragment) = fragment {
+        stripped.push('#');
+        stripped.push_str(fragment);
+    }
+    ferrite_core::ModuleId::new(stripped)
 }
 
 #[cfg(test)]
@@ -239,6 +253,8 @@ mod timestamp_tests {
             ("/dep.js?t=other", "/dep.js?t=other"),
             ("/dep.js?t=", "/dep.js?t="),
             ("/dep.js?target=123", "/dep.js?target=123"),
+            ("/dep.js?raw&t=123#icon", "/dep.js?raw#icon"),
+            ("/dep.js?t=123#icon", "/dep.js#icon"),
         ] {
             assert_eq!(
                 super::strip_hmr_timestamp(&ferrite_core::ModuleId::new(input)).0,

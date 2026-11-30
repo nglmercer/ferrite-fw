@@ -294,7 +294,7 @@ impl DevServer {
                             )
                         })
                     {
-                        url = format!("{url}?asset-shim");
+                        url = ModuleId::new(url).with_query_flag("asset-shim").0;
                     }
                     let kind = match import.kind {
                         ferrite_transform::ParsedImportKind::Static => ImportKind::Static,
@@ -314,10 +314,9 @@ impl DevServer {
                     let browser_url = timestamp.map_or_else(
                         || url.clone(),
                         |timestamp| {
-                            format!(
-                                "{url}{}t={timestamp}",
-                                if url.contains('?') { "&" } else { "?" }
-                            )
+                            ModuleId::new(&url)
+                                .with_query_flag(&format!("t={timestamp}"))
+                                .0
                         },
                     );
                     // Bare specifiers stay for the browser; record the URL
@@ -654,7 +653,10 @@ impl DevServer {
         query: &str,
         source: &str,
     ) -> Result<Option<PipelineModule>> {
-        let kind = query.split('&').next().unwrap_or("");
+        let kind = query
+            .split('&')
+            .find(|part| matches!(*part, "raw" | "url" | "inline" | "worker" | "wasm"))
+            .unwrap_or("");
         match kind {
             "raw" => Ok(Some(PipelineModule::code_only(
                 id.clone(),
@@ -679,6 +681,11 @@ impl DevServer {
                         )
                         .await?
                         .unwrap_or_else(|| path_part.to_string())
+                };
+                let url = if let Some(fragment) = id.split_query_fragment().2 {
+                    format!("{url}#{fragment}")
+                } else {
+                    url
                 };
                 Ok(Some(PipelineModule::code_only(
                     id.clone(),

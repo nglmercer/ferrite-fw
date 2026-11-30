@@ -35,6 +35,53 @@ pub struct Resolver {
     pub lockfile: PathBuf,
 }
 
+fn suffix_parts(suffix: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let Some(suffix) = suffix else {
+        return (None, None);
+    };
+    let fragment = suffix.find('#').map(|index| &suffix[index + 1..]);
+    let query = suffix
+        .strip_prefix('?')
+        .map(|rest| rest.split('#').next().unwrap_or(rest));
+    (query, fragment)
+}
+
+fn render_suffix(query: Option<&str>, fragment: Option<&str>) -> Option<String> {
+    let mut rendered = String::new();
+    if let Some(query) = query {
+        if !query.is_empty() {
+            rendered.push('?');
+            rendered.push_str(query);
+        }
+    }
+    if let Some(fragment) = fragment {
+        if !fragment.is_empty() {
+            rendered.push('#');
+            rendered.push_str(fragment);
+        }
+    }
+    (!rendered.is_empty()).then_some(rendered)
+}
+
+fn merge_mapped_query(
+    target_suffix: Option<&str>,
+    importer_suffix: Option<&str>,
+) -> Option<String> {
+    let (target_query, target_fragment) = suffix_parts(target_suffix);
+    let (importer_query, importer_fragment) = suffix_parts(importer_suffix);
+    let query = match (importer_query, target_query) {
+        (Some(importer), Some(target)) if !importer.is_empty() && !target.is_empty() => {
+            Some(format!("{importer}&{target}"))
+        }
+        (Some(importer), _) if !importer.is_empty() => Some(importer.to_string()),
+        (_, Some(target)) if !target.is_empty() => Some(target.to_string()),
+        _ => None,
+    };
+    // A specifier can carry only one fragment. The importing specifier is the
+    // outer URL and therefore takes precedence over the mapped target default.
+    render_suffix(query.as_deref(), importer_fragment.or(target_fragment))
+}
+
 impl Resolver {
     /// Build a resolver from config.
     #[must_use]
@@ -394,11 +441,20 @@ impl Resolver {
             if let Some(target) =
                 resolve_package_map(&exports, export_subpath, &self.conditions, MapKind::Exports)?
             {
-                let file = dir.join(target.strip_prefix("./").expect("validated local export"));
+                let relative = target.strip_prefix("./").expect("validated local export");
+                let (path, suffix) = crate::exports::split_target_suffix(relative);
+                let file = dir.join(path);
                 if !file.is_file() {
                     return Err(FerriteError::Resolve(format!("export target `{target}` in {name} is not an existing file; package maps do not probe extensions or directory indexes")));
                 }
-                return self.finalize_package_file(dir, &file, query, pkg.as_ref(), in_store);
+                let merged_query = merge_mapped_query(suffix, query);
+                return self.finalize_package_file(
+                    dir,
+                    &file,
+                    merged_query.as_deref(),
+                    pkg.as_ref(),
+                    in_store,
+                );
             }
             return Err(FerriteError::Resolve(format!(
                 "package `{name}` does not export `{export_subpath}`"
@@ -468,10 +524,13 @@ impl Resolver {
                     return Ok(None);
                 };
                 if let Some(relative) = target.strip_prefix("./") {
-                    let file = dir.join(relative);
+                    let (path, suffix) = crate::exports::split_target_suffix(relative);
+                    let file = dir.join(path);
                     if !file.is_file() {
                         return Err(FerriteError::Resolve(format!("import target `{target}` is not an existing file; package maps do not probe extensions or directory indexes")));
                     }
+                    let merged_query = merge_mapped_query(suffix, query);
+                    let query = merged_query.as_deref();
                     return if is_under(&file, &self.npm_store) {
                         self.finalize_npm_file(&file, &self.npm_path_to_url(&file), query)
                             .map(Some)

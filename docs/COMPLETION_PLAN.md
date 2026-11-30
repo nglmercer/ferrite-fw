@@ -67,7 +67,7 @@ sandbox or a hard memory limit.
 - [x] Workspace discovery, local links, importer identity and project/editor resolution.
 - [x] Root optional dependencies and a portable all-platform frozen graph.
 - [x] Checked exports/imports target validation, dependency-backed imports, nearest scopes and exact map files.
-- [ ] Package-map URL query/fragment targets and remaining CJS helper interoperability.
+- [ ] Remaining CJS helper interoperability.
 
 Existing locks with SHA-256/384/512 remain valid. Old entries lacking integrity
 need a non-frozen install to obtain registry integrity/shasum before downloading.
@@ -298,8 +298,9 @@ package manifests fail instead of silently falling back to index files.
 dependency/peer context. Relative imports inside the npm store retain canonical
 npm identities. Package maps resolve exact files without extension/index probing.
 Aliases and mapped dependencies have a bounded redirect depth to diagnose cycles.
-URL-scheme targets and target URL queries/fragments remain explicitly unsupported;
-this is not complete Node resolution or CJS interoperability parity.
+URL-scheme targets remain explicitly unsupported; relative target queries and
+fragments resolve as module-identity suffixes while filesystem loading uses the
+target path. This is not complete Node resolution or CJS interoperability parity.
 
 The Node reference fixture compares supported exports cases using an explicitly
 installed Node executable. The emitted integration fixture verifies distinct

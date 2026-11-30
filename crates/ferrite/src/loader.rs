@@ -211,6 +211,31 @@ impl BuildLoader {
     }
 }
 
+fn append_asset_suffix(url: &str, query: Option<&str>, fragment: Option<&str>) -> String {
+    let parsed = ModuleId::new(url);
+    let (path, existing_query, existing_fragment) = parsed.split_query_fragment();
+    let mut output = path.to_string();
+    let query = match (existing_query, query) {
+        (Some(existing), Some(extra)) if !existing.is_empty() && !extra.is_empty() => {
+            Some(format!("{existing}&{extra}"))
+        }
+        (Some(existing), _) if !existing.is_empty() => Some(existing.to_string()),
+        (_, Some(extra)) if !extra.is_empty() => Some(extra.to_string()),
+        _ => None,
+    };
+    if let Some(query) = query {
+        output.push('?');
+        output.push_str(&query);
+    }
+    if let Some(fragment) = fragment.or(existing_fragment) {
+        if !fragment.is_empty() {
+            output.push('#');
+            output.push_str(fragment);
+        }
+    }
+    output
+}
+
 #[async_trait::async_trait]
 impl ModuleLoader for BuildLoader {
     fn asset_files(&self, id: &ModuleId) -> Vec<String> {
@@ -246,10 +271,34 @@ impl ModuleLoader for BuildLoader {
             }
         }
         let module = self.server.pipeline_module(id, None, env).await?;
-        let asset_query_target = query
-            .and_then(|query| query.split('&').next())
-            .filter(|kind| matches!(*kind, "worker" | "wasm" | "url"))
-            .map(|kind| (kind, ModuleId::new(path)));
+        if let Some(asset_id) = id.without_query_flag("asset-shim") {
+            let file = self.server.id_to_file(&asset_id)?;
+            let bytes = std::fs::read(&file)?;
+            let name = file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "asset".to_string());
+            let url = self.emit_url(id, &name, bytes, env).await?;
+            let (_, asset_query, asset_fragment) = asset_id.split_query_fragment();
+            let url = append_asset_suffix(&url, asset_query, asset_fragment);
+            return Ok(LoadedModule {
+                id: id.clone(),
+                code: ferrite_assets::asset_to_js(&url),
+                imports: Vec::new(),
+                side_effects: module.side_effects,
+                module_type: ModuleType::Js,
+                map: None,
+                css: None,
+                shake: Some(ferrite_transform::ShakeInfo::default()),
+            });
+        }
+        let asset_query_target = query.and_then(|query| {
+            query
+                .split('&')
+                .find(|part| matches!(*part, "raw" | "url" | "inline" | "worker" | "wasm"))
+                .filter(|kind| matches!(*kind, "worker" | "wasm" | "url"))
+                .map(|kind| (kind, ModuleId::new(path)))
+        });
         let worker_target = asset_query_target
             .as_ref()
             .filter(|(kind, _)| *kind == "worker")
@@ -315,7 +364,18 @@ impl ModuleLoader for BuildLoader {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| fallback.to_string());
             let url = self.emit_url(id, &name, bytes, env).await?;
-            let source_url = format!("{path:?}");
+            let fragment = id.split_query_fragment().2;
+            let url = if kind == "URL" {
+                fragment.map_or_else(|| url.clone(), |fragment| format!("{url}#{fragment}"))
+            } else {
+                url
+            };
+            let source_path = if kind == "URL" {
+                fragment.map_or_else(|| path.to_string(), |fragment| format!("{path}#{fragment}"))
+            } else {
+                path.to_string()
+            };
+            let source_url = format!("{source_path:?}");
             if !code.contains(&source_url) {
                 return Err(FerriteError::Build(format!(
                     "{kind} shim for `{id}` no longer contains its source URL; cannot emit a production asset"
@@ -326,40 +386,11 @@ impl ModuleLoader for BuildLoader {
         let mut imports = Vec::new();
         let mut import_bindings = Vec::new();
         for (index, (_specifier, dep, kind)) in module.imports.iter().enumerate() {
-            // Dropped `?asset-shim` edges drop their bindings in step.
             let bindings = module
                 .shake
                 .as_ref()
                 .and_then(|shake| shake.import_bindings.get(index).cloned());
-            if let Some(plain) = dep.0.strip_suffix("?asset-shim") {
-                // Eagerly resolve `?asset-shim` imports to final URLs.
-                let asset_id = ModuleId::new(plain);
-                match self.server.id_to_file(&asset_id).and_then(|file| {
-                    let bytes = std::fs::read(&file)?;
-                    let name = file
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "asset".to_string());
-                    Ok((name, bytes))
-                }) {
-                    Ok((name, bytes)) => {
-                        let url = self.emit_url(id, &name, bytes, env).await?;
-                        for quote in ['"', '\'', '`'] {
-                            code = code.replace(
-                                &format!("{quote}{}{quote}", dep.0),
-                                &format!("{quote}{url}{quote}"),
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!("cannot emit asset `{plain}`: {error}");
-                        imports.push((dep.0.clone(), dep.clone(), kind.clone()));
-                        if let Some(bindings) = bindings {
-                            import_bindings.push(bindings);
-                        }
-                    }
-                }
-            } else {
+            {
                 imports.push((dep.0.clone(), dep.clone(), kind.clone()));
                 if let Some(bindings) = bindings {
                     import_bindings.push(bindings);

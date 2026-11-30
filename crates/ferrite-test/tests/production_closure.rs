@@ -637,6 +637,70 @@ async fn url_query_emits_hashed_asset_instead_of_source_path() {
 }
 
 #[tokio::test]
+async fn asset_fragments_survive_production_emission() {
+    let project = ferrite_test::TempProject::new(&[
+        (
+            "index.html",
+            "<html><body><script type='module' src='/src/main.js'></script></body></html>",
+        ),
+        (
+            "src/main.js",
+            "import logo from './logo.svg#icon';\nimport explicit from './logo.svg?url#explicit';\nglobalThis.logo = logo;\nglobalThis.explicit = explicit;\n",
+        ),
+        ("src/logo.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>"),
+    ]);
+    let mut config = project.resolve_config_mode("production");
+    config.build.minify = true;
+    ferrite::Builder::new(config.clone(), vec![])
+        .build("client")
+        .await
+        .unwrap();
+    let js: String = std::fs::read_dir(config.out_dir().join("assets"))
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            path.extension()
+                .is_some_and(|extension| extension == "js")
+                .then(|| std::fs::read_to_string(path).unwrap())
+        })
+        .collect();
+    assert!(js.contains("#icon"), "{js}");
+    assert!(js.contains("#explicit"), "{js}");
+    assert!(
+        std::fs::read_dir(config.out_dir().join("assets"))
+            .unwrap()
+            .filter_map(|entry| entry
+                .unwrap()
+                .path()
+                .extension()
+                .map(|extension| extension == "svg"))
+            .any(|is_svg| is_svg),
+        "{js}"
+    );
+}
+
+#[tokio::test]
+async fn first_asset_query_flag_wins_for_raw_before_url() {
+    let project = ferrite_test::TempProject::new(&[
+        (
+            "index.html",
+            "<html><body><script type='module' src='/src/main.js'></script></body></html>",
+        ),
+        (
+            "src/main.js",
+            "import text from './notes.txt?raw&url';\nglobalThis.text = text;\n",
+        ),
+        ("src/notes.txt", "hello notes"),
+    ]);
+    let mut config = project.resolve_config_mode("production");
+    config.build.minify = true;
+    ferrite::Builder::new(config, vec![])
+        .build("client")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn production_url_query_runs_resolve_file_url_with_emitted_name() {
     struct Cdn;
     #[async_trait::async_trait]
@@ -649,7 +713,10 @@ async fn production_url_query_runs_resolve_file_url_with_emitted_name() {
             _: &ferrite::plugin::PluginContext,
             request: ferrite::plugin::ResolveFileUrlRequest,
         ) -> ferrite::Result<Option<String>> {
-            Ok(Some(format!("https://cdn.example/{}", request.file_name)))
+            Ok(Some(format!(
+                "https://cdn.example/{}?sig=abc",
+                request.file_name
+            )))
         }
     }
     let project = ferrite_test::TempProject::new(&[
@@ -679,4 +746,6 @@ async fn production_url_query_runs_resolve_file_url_with_emitted_name() {
         })
         .collect();
     assert!(js.contains("https://cdn.example/assets/logo."), "{js}");
+    assert!(js.contains("?sig=abc"), "{js}");
+    assert!(!js.contains("?sig=abc?"), "{js}");
 }

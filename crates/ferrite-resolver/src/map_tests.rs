@@ -17,7 +17,6 @@ fn checked_maps_reject_invalid_targets_and_preserve_array_and_condition_fallback
         "./nested/./file.js",
         "./a\\b.js",
         "./bad%xy.js",
-        "./file.js?unsupported",
     ] {
         assert!(
             resolve_package_map(&json!(target), ".", &[], MapKind::Exports).is_err(),
@@ -72,6 +71,31 @@ fn checked_maps_reject_invalid_targets_and_preserve_array_and_condition_fallback
         resolve_package_map(&json!("./space%20name.js"), ".", &[], MapKind::Exports).unwrap(),
         Some("./space name.js".into())
     );
+    assert_eq!(
+        resolve_package_map(
+            &json!("./file.js?runtime=server#hash"),
+            ".",
+            &[],
+            MapKind::Exports
+        )
+        .unwrap(),
+        Some("./file.js?runtime=server#hash".into())
+    );
+    assert_eq!(
+        resolve_package_map(&json!("./file.js#hash"), ".", &[], MapKind::Exports).unwrap(),
+        Some("./file.js#hash".into())
+    );
+    for target in [
+        "./file.js?",
+        "./file.js#",
+        "./file.js?#hash",
+        "./file.js?bad\\x",
+    ] {
+        assert!(
+            resolve_package_map(&json!(target), ".", &[], MapKind::Exports).is_err(),
+            "{target}"
+        );
+    }
     let map = json!({"./*":"./src/*"});
     assert!(resolve_package_map(&map, "./%2e%2e/outside", &[], MapKind::Exports).is_err());
 }
@@ -101,7 +125,7 @@ fn imports_use_nearest_scope_conditions_exact_files_and_circular_alias_bounds() 
     write(
         root.path(),
         "package.json",
-        r##"{"imports":{"#local":{"import":"./esm.js","require":"./cjs.cjs"},"#pattern/*":"./src/*.js","#missing":"./missing","#directory":"./src","#dependency":"dep","#blocked":null}}"##,
+        r##"{"imports":{"#local":{"import":"./esm.js","require":"./cjs.cjs"},"#pattern/*":"./src/*.js","#missing":"./missing","#directory":"./src","#dependency":"dep","#query":"./esm.js?type=import#hash","#fragment":"./esm.js#hash","#blocked":null}}"##,
     );
     for file in [
         "esm.js",
@@ -153,6 +177,32 @@ fn imports_use_nearest_scope_conditions_exact_files_and_circular_alias_bounds() 
             .id
             .0,
         "/src/file.js"
+    );
+    assert_eq!(
+        resolve(&resolver, "/entry.js", "#query?raw", ResolveKind::Import)
+            .unwrap()
+            .id
+            .0,
+        "/esm.js?raw&type=import#hash"
+    );
+    assert_eq!(
+        resolve(&resolver, "/entry.js", "#fragment", ResolveKind::Import)
+            .unwrap()
+            .id
+            .0,
+        "/esm.js#hash"
+    );
+    assert_eq!(
+        resolve(
+            &resolver,
+            "/entry.js",
+            "#query?raw#importer",
+            ResolveKind::Import
+        )
+        .unwrap()
+        .id
+        .0,
+        "/esm.js?raw&type=import#importer"
     );
     assert!(
         resolve(&resolver, "/entry.js", "#dependency", ResolveKind::Import)
@@ -369,4 +419,38 @@ fn malformed_package_manifests_do_not_fall_back_to_index() {
         .unwrap_err()
         .to_string()
         .contains("invalid package manifest"));
+}
+
+#[test]
+fn export_target_query_suffixes_are_module_identity_not_filenames() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "node_modules/pkg/package.json",
+        r#"{"exports":{".":"./index.js?target=export#hash","./plain":"./index.js"}}"#,
+    );
+    write(
+        root.path(),
+        "node_modules/pkg/index.js",
+        "export const value = 1;",
+    );
+    let resolver = Resolver::for_environment(
+        root.path().into(),
+        &Default::default(),
+        &EnvironmentKind::Ssr,
+    );
+    assert_eq!(
+        resolve(&resolver, "/entry.js", "pkg", ResolveKind::Import)
+            .unwrap()
+            .id
+            .0,
+        "/node_modules/pkg/index.js?target=export#hash"
+    );
+    assert_eq!(
+        resolve(&resolver, "/entry.js", "pkg?raw", ResolveKind::Import)
+            .unwrap()
+            .id
+            .0,
+        "/node_modules/pkg/index.js?raw&target=export#hash"
+    );
 }
