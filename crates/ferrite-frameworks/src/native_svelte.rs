@@ -319,14 +319,7 @@ fn prepare_script(
     filename: &Path,
     _server: bool,
 ) -> Result<PreparedScript> {
-    let unsupported = [
-        "$derived",
-        "$effect",
-        "$props",
-        "$bindable",
-        "$inspect",
-        "$host",
-    ];
+    let unsupported = ["$effect", "$props", "$bindable", "$inspect", "$host"];
     for token in unsupported {
         if raw.contains(token) {
             return Err(FerriteError::Build(format!(
@@ -334,6 +327,12 @@ fn prepare_script(
                 filename.display()
             )));
         }
+    }
+    if raw.contains("$derived.by") {
+        return Err(FerriteError::Build(format!(
+            "{}: `$derived.by` is not yet supported by the Rust-native Svelte compiler",
+            filename.display()
+        )));
     }
     if has_top_level_keyword(raw, "export") {
         return Err(FerriteError::Build(format!(
@@ -360,7 +359,7 @@ fn prepare_script(
     impl<'a> oxc_ast_visit::Visit<'a> for StateUseCollector {
         fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
             if let oxc_ast::ast::Expression::Identifier(identifier) = &call.callee {
-                if identifier.name == "$state" {
+                if identifier.name == "$state" || identifier.name == "$derived" {
                     self.starts.push(identifier.span.start as usize);
                 }
             }
@@ -374,6 +373,7 @@ fn prepare_script(
         close: usize,
         name: String,
         proxied: bool,
+        derived: bool,
     }
 
     let mut accepted = Vec::new();
@@ -386,13 +386,23 @@ fn prepare_script(
                 let oxc_ast::ast::Expression::Identifier(callee) = &call.callee else {
                     continue;
                 };
-                if callee.name != "$state" {
+                let derived = if callee.name == "$derived" {
+                    true
+                } else if callee.name == "$state" {
+                    false
+                } else {
                     continue;
+                };
+                if derived && call.arguments.len() != 1 {
+                    return Err(FerriteError::Build(format!(
+                        "{}: `$derived` declarations must contain exactly one expression",
+                        filename.display()
+                    )));
                 }
                 let oxc_ast::ast::BindingPattern::BindingIdentifier(binding) = &declarator.id
                 else {
                     return Err(FerriteError::Build(format!(
-                        "{}: `$state` declarations must bind a simple top-level variable",
+                        "{}: `$state`/`$derived` declarations must bind a simple top-level variable",
                         filename.display()
                     )));
                 };
@@ -414,13 +424,14 @@ fn prepare_script(
                         filename.display()
                     )));
                 }
-                let proxied = !call.arguments.is_empty();
+                let proxied = !derived && !call.arguments.is_empty();
                 accepted.push(AcceptedStateCall {
                     start: callee.span.start as usize,
                     open,
                     close,
                     name: binding.name.to_string(),
                     proxied,
+                    derived,
                 });
             }
         }
@@ -438,7 +449,7 @@ fn prepare_script(
         .any(|start| !accepted_starts.contains(start))
     {
         return Err(FerriteError::Build(format!(
-            "{}: `$state` declarations must be simple top-level component variables in the Rust-native compiler",
+            "{}: `$state`/`$derived` declarations must be simple top-level component variables in the Rust-native compiler",
             filename.display()
         )));
     }
@@ -448,31 +459,44 @@ fn prepare_script(
     let mut client = String::with_capacity(stripped.len());
     let mut server = String::with_capacity(stripped.len());
     let mut cursor = 0;
+    let mut derived_vars = BTreeSet::new();
     for call in accepted {
-        state_vars.insert(call.name.clone());
-        proxied_states.insert(call.name);
         let inner = &stripped[call.open + 1..call.close];
         client.push_str(&stripped[cursor..call.start]);
-        if call.proxied {
-            client.push_str("$.state($.proxy(");
-        } else {
-            client.push_str("$.state(");
-        }
-        client.push_str(inner);
-        if call.proxied {
-            client.push(')');
-        }
-        client.push(')');
         server.push_str(&stripped[cursor..call.start]);
-        if inner.trim().is_empty() {
-            server.push_str("(void 0)");
-        } else {
+        if call.derived {
+            derived_vars.insert(call.name.clone());
+            client.push_str("$.derived(() => ");
+            client.push_str(inner);
+            client.push(')');
             server.push('(');
             server.push_str(inner);
             server.push(')');
+        } else {
+            state_vars.insert(call.name.clone());
+            proxied_states.insert(call.name);
+            if call.proxied {
+                client.push_str("$.state($.proxy(");
+            } else {
+                client.push_str("$.state(");
+            }
+            client.push_str(inner);
+            if call.proxied {
+                client.push(')');
+            }
+            client.push(')');
+            if inner.trim().is_empty() {
+                server.push_str("(void 0)");
+            } else {
+                server.push('(');
+                server.push_str(inner);
+                server.push(')');
+            }
         }
         cursor = call.close + 1;
     }
+    validate_readonly_runes(&stripped, &derived_vars, filename)?;
+    state_vars.extend(derived_vars);
     client.push_str(&stripped[cursor..]);
     server.push_str(&stripped[cursor..]);
     let (client_imports, client) = hoist_imports(client, filename)?;
@@ -487,6 +511,76 @@ fn prepare_script(
         state_vars,
         proxied_states,
     })
+}
+
+fn validate_readonly_runes(
+    script: &str,
+    readonly_vars: &BTreeSet<String>,
+    filename: &Path,
+) -> Result<()> {
+    if readonly_vars.is_empty() {
+        return Ok(());
+    }
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, script, oxc_span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(FerriteError::Build(format!(
+            "{}: component script is not valid JavaScript after TypeScript stripping",
+            filename.display()
+        )));
+    }
+    let scoping = oxc_semantic::SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic
+        .into_scoping();
+    let readonly_symbols = scoping
+        .symbol_ids()
+        .filter(|symbol| {
+            readonly_vars.contains(scoping.symbol_name(*symbol))
+                && scoping.symbol_scope_id(*symbol) == scoping.root_scope_id()
+        })
+        .collect::<Vec<_>>();
+    struct WriteVisitor<'s, 'v> {
+        scoping: &'s oxc_semantic::Scoping,
+        readonly_vars: &'v BTreeSet<String>,
+        readonly_symbols: &'v [oxc_syntax::symbol::SymbolId],
+        written: Option<String>,
+    }
+    impl<'a> oxc_ast_visit::Visit<'a> for WriteVisitor<'_, '_> {
+        fn visit_identifier_reference(
+            &mut self,
+            identifier: &oxc_ast::ast::IdentifierReference<'a>,
+        ) {
+            if self.written.is_none()
+                && self.readonly_vars.contains(identifier.name.as_str())
+                && identifier
+                    .reference_id
+                    .get()
+                    .and_then(|id| self.scoping.get_reference(id).symbol_id())
+                    .is_some_and(|symbol| self.readonly_symbols.contains(&symbol))
+                && identifier
+                    .reference_id
+                    .get()
+                    .is_some_and(|id| self.scoping.get_reference(id).is_write())
+            {
+                self.written = Some(identifier.name.to_string());
+            }
+        }
+    }
+    let mut visitor = WriteVisitor {
+        scoping: &scoping,
+        readonly_vars,
+        readonly_symbols: &readonly_symbols,
+        written: None,
+    };
+    visitor.visit_program(&parsed.program);
+    if let Some(name) = visitor.written {
+        return Err(FerriteError::Build(format!(
+            "{}: derived rune `{name}` is read-only and cannot be reassigned",
+            filename.display()
+        )));
+    }
+    Ok(())
 }
 
 fn hoist_imports(code: String, filename: &Path) -> Result<(String, String)> {
@@ -2262,7 +2356,6 @@ let count: number = $state(0);
         for source in [
             "<script>export const x = 1;</script><p>{x}</p>",
             "{#each items as item}<p>{item}</p>{/each}",
-            "<script>let count = $derived(1);</script><p>{count}</p>",
         ] {
             let error = compile_svelte_core(
                 Path::new("/project"),
@@ -3017,5 +3110,40 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             "{}",
             server.code
         );
+    }
+    #[test]
+    fn derived_state_is_reactive_and_readonly() {
+        let source = "<script>let count = $state(1); let double = $derived(count * 2); function inc() { count += 1 }</script><button onclick={inc}>{double}</button>";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(
+            client.code.contains("$.derived(() => $.get(count) * 2)"),
+            "{}",
+            client.code
+        );
+        assert!(client.code.contains("$.get(double)"), "{}", client.code);
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(
+            server.code.contains("let double = (count * 2)"),
+            "{}",
+            server.code
+        );
+        let error = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let x = $derived(1); function bad() { x = 2 }</script><p>{x}</p>",
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("read-only"), "{error}");
     }
 }
