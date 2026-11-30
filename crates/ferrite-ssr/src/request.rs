@@ -31,6 +31,10 @@ pub struct SsrContext {
     pub nonce: Option<String>,
     /// Preload files for this route (from the manifest).
     pub preload: Vec<String>,
+    /// Directory depth of the final HTML document below the deployment root.
+    /// Static generation sets this explicitly because `/a/b` is materialized
+    /// as `/a/b/index.html`; dynamic rendering derives it from the request path.
+    pub asset_depth: Option<usize>,
 }
 
 /// Rendered body: full string or byte stream (§48).

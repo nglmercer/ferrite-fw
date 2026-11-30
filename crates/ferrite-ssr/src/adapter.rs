@@ -115,6 +115,7 @@ pub struct JsSsrAdapter {
     export: String,
     shell: Option<String>,
     streaming: bool,
+    relative_base_assets: bool,
 }
 
 impl JsSsrAdapter {
@@ -129,6 +130,7 @@ impl JsSsrAdapter {
             export: "render".to_string(),
             shell: None,
             streaming: false,
+            relative_base_assets: false,
         }
     }
 
@@ -238,6 +240,219 @@ impl JsSsrAdapter {
         self.shell = Some(shell.into());
         self
     }
+
+    /// Rewrite generated `./` shell and preload URLs for the document depth.
+    /// This is used only for relative-base output; absolute bases are already
+    /// independent of the route at which the document is served.
+    #[must_use]
+    pub fn with_relative_base_assets(mut self, enabled: bool) -> Self {
+        self.relative_base_assets = enabled;
+        self
+    }
+}
+
+fn document_depth(uri: &str) -> usize {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let segments = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .count();
+    if segments == 0 {
+        0
+    } else if path.ends_with('/') {
+        segments
+    } else {
+        segments - 1
+    }
+}
+
+fn depth_prefix(depth: usize) -> String {
+    if depth == 0 {
+        "./".into()
+    } else {
+        "../".repeat(depth)
+    }
+}
+
+fn rewrite_relative_url(value: &str, depth: usize) -> String {
+    value
+        .strip_prefix("./")
+        .map(|suffix| format!("{}{suffix}", depth_prefix(depth)))
+        .unwrap_or_else(|| value.to_string())
+}
+
+fn rewrite_relative_preloads(files: &[String], depth: usize) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| rewrite_relative_url(file, depth))
+        .collect()
+}
+
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, byte) in tag.bytes().enumerate().skip(1) {
+        if let Some(expected) = quote {
+            if byte == expected {
+                quote = None;
+            }
+        } else if matches!(byte, b'"' | b'\'') {
+            quote = Some(byte);
+        } else if byte == b'>' {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn ascii_eq_prefix(bytes: &[u8], index: usize, name: &str) -> bool {
+    bytes
+        .get(index..index + name.len())
+        .is_some_and(|value| value.eq_ignore_ascii_case(name.as_bytes()))
+}
+
+fn attribute_at(bytes: &[u8], index: usize) -> Option<usize> {
+    for name in ["src", "href"] {
+        if ascii_eq_prefix(bytes, index, name) {
+            let mut end = index + name.len();
+            while bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+                end += 1;
+            }
+            if bytes.get(end) == Some(&b'=') {
+                return Some(end + 1);
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_tag_urls(tag: &str, depth: usize) -> String {
+    let bytes = tag.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    let mut in_quote = None;
+    while index < bytes.len() {
+        if let Some(quote) = in_quote {
+            output.push(bytes[index]);
+            if bytes[index] == quote {
+                in_quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(bytes[index], b'"' | b'\'') {
+            in_quote = Some(bytes[index]);
+            output.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        if bytes[index].is_ascii_whitespace() {
+            let mut attribute = index;
+            while bytes.get(attribute).is_some_and(u8::is_ascii_whitespace) {
+                attribute += 1;
+            }
+            if let Some(value_start) = attribute_at(bytes, attribute) {
+                output.extend_from_slice(&bytes[index..value_start]);
+                index = value_start;
+                while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+                    output.push(bytes[index]);
+                    index += 1;
+                }
+                let (end, quoted_value) = match bytes.get(index) {
+                    Some(b'"' | b'\'') => {
+                        let quote = bytes[index];
+                        output.push(quote);
+                        index += 1;
+                        let end = bytes[index..]
+                            .iter()
+                            .position(|byte| *byte == quote)
+                            .map(|offset| index + offset)
+                            .unwrap_or(bytes.len());
+                        (end, true)
+                    }
+                    _ => {
+                        let end = bytes[index..]
+                            .iter()
+                            .position(|byte| byte.is_ascii_whitespace() || *byte == b'>')
+                            .map(|offset| index + offset)
+                            .unwrap_or(bytes.len());
+                        (end, false)
+                    }
+                };
+                if let Ok(value) = std::str::from_utf8(&bytes[index..end]) {
+                    output.extend_from_slice(rewrite_relative_url(value, depth).as_bytes());
+                } else {
+                    output.extend_from_slice(&bytes[index..end]);
+                }
+                if quoted_value && end < bytes.len() {
+                    output.push(bytes[end]);
+                    index = end + 1;
+                } else {
+                    index = end;
+                }
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(output).expect("rewritten HTML attribute remains UTF-8")
+}
+
+fn is_base_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'<' || bytes[1] == b'/' {
+        return false;
+    }
+    let mut end = 1;
+    while bytes
+        .get(end)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+    {
+        end += 1;
+    }
+    bytes
+        .get(1..end)
+        .is_some_and(|name| name.eq_ignore_ascii_case(b"base"))
+}
+
+fn rewrite_relative_shell_urls(shell: &str, depth: usize) -> String {
+    let mut output = String::with_capacity(shell.len());
+    let mut remaining = shell;
+    while let Some(start) = remaining.find('<') {
+        output.push_str(&remaining[..start]);
+        let tag = &remaining[start..];
+        let Some(end) = tag_end(tag) else {
+            output.push_str(tag);
+            return output;
+        };
+        let tag_text = &tag[..=end];
+        if is_base_tag(tag_text) {
+            output.push_str(tag_text);
+        } else {
+            output.push_str(&rewrite_tag_urls(tag_text, depth));
+        }
+        remaining = &tag[end + 1..];
+    }
+    output.push_str(remaining);
+    output
+}
+
+fn shell_inputs<'a>(
+    shell: &'a str,
+    preload: &'a [String],
+    enabled: bool,
+    depth: usize,
+) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, [String]>) {
+    if !enabled {
+        return (
+            std::borrow::Cow::Borrowed(shell),
+            std::borrow::Cow::Borrowed(preload),
+        );
+    }
+    (
+        std::borrow::Cow::Owned(rewrite_relative_shell_urls(shell, depth)),
+        std::borrow::Cow::Owned(rewrite_relative_preloads(preload, depth)),
+    )
 }
 
 #[async_trait::async_trait]
@@ -249,6 +464,7 @@ impl SsrAdapter for JsSsrAdapter {
         } else {
             context.url.clone()
         };
+        let asset_depth = context.asset_depth.unwrap_or_else(|| document_depth(&url));
         let environment = RuntimeEnvironment {
             ssr: true,
             request_id: None,
@@ -296,7 +512,13 @@ impl SsrAdapter for JsSsrAdapter {
                         "streaming shell requires exactly one ssr-outlet".into(),
                     ));
                 }
-                let shell = inject_shell(shell, "<!--ssr-outlet-->", &context.preload);
+                let (shell, preload) = shell_inputs(
+                    shell,
+                    &context.preload,
+                    self.relative_base_assets,
+                    asset_depth,
+                );
+                let shell = inject_shell(&shell, "<!--ssr-outlet-->", &preload);
                 let (prefix, suffix) = shell
                     .split_once("<!--ssr-outlet-->")
                     .expect("validated outlet");
@@ -325,7 +547,13 @@ impl SsrAdapter for JsSsrAdapter {
             .await?;
         let mut response = js_render_response(result, &self.export)?;
         if let (Some(shell), crate::RenderBody::Full(html)) = (&self.shell, &mut response.body) {
-            *html = inject_shell(shell, html, &context.preload);
+            let (shell, preload) = shell_inputs(
+                shell,
+                &context.preload,
+                self.relative_base_assets,
+                asset_depth,
+            );
+            *html = inject_shell(&shell, html, &preload);
         }
         Ok(response)
     }
@@ -468,6 +696,50 @@ mod rquickjs_tests {
             .headers
             .iter()
             .any(|(name, value)| name == "x-engine" && value == "rquickjs"));
+    }
+
+    #[tokio::test]
+    async fn relative_base_shell_and_preloads_use_document_depth() {
+        let graph = CompiledModuleGraph {
+            entry: "/entry.js".into(),
+            modules: vec![CompiledModule {
+                id: "/entry.js".into(),
+                code: "export function render() { return '<a href=\"./body\">body</a>'; }".into(),
+                url: None,
+            }],
+        };
+        let runtime: Arc<dyn JsRuntime> =
+            Arc::new(ferrite_runtime::quickjs::QuickJsRuntime::with_defaults());
+        let adapter = JsSsrAdapter::new_graph(runtime, graph)
+            .unwrap()
+            .with_shell("<head><base href=\"./\"></head><body><script src='./assets/app.js'></script><img src=./assets/icon.png><!--ssr-outlet--></body>")
+            .with_relative_base_assets(true);
+        let response = adapter
+            .render(
+                SsrHttpRequest {
+                    method: "GET".into(),
+                    uri: "/products/item".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+                SsrContext {
+                    preload: vec!["./ssr-assets/assets/app.css".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let crate::RenderBody::Full(html) = response.body else {
+            panic!("expected full body");
+        };
+        assert!(html.contains("src='../assets/app.js'"), "{html}");
+        assert!(html.contains("src=../assets/icon.png"), "{html}");
+        assert!(html.contains("<base href=\"./\">"), "{html}");
+        assert!(
+            html.contains("href=\"../ssr-assets/assets/app.css\""),
+            "{html}"
+        );
+        assert!(html.contains("<a href=\"./body\">body</a>"), "{html}");
     }
 
     #[tokio::test]

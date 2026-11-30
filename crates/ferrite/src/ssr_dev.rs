@@ -19,7 +19,11 @@ pub async fn create_dev_ssr_adapter(
     let server = Arc::new(server.weak_handle());
     let resolved = Arc::new(resolved.clone());
     let default_shell = shell.to_string();
-    let base = crate::loader::with_trailing_slash(&resolved.base);
+    let base = if crate::ssr_build::is_relative_base(&resolved.base) {
+        "/".into()
+    } else {
+        crate::loader::with_trailing_slash(&resolved.base)
+    };
     Ok(Arc::new(ferrite_ssr::FnAdapter::new(
         move |request: ferrite_ssr::SsrHttpRequest, mut context: ferrite_ssr::SsrContext| {
             let server = server.clone();
@@ -70,7 +74,8 @@ pub async fn create_dev_ssr_adapter(
                 let shell = crate::ssr_islands::inject_dev_bootstrap(&shell, &resolved);
                 let adapter = ferrite_ssr::JsSsrAdapter::new_graph(runtime, graph)?
                     .with_shell(shell)
-                    .with_streaming(resolved.ssr.streaming);
+                    .with_streaming(resolved.ssr.streaming)
+                    .with_relative_base_assets(crate::ssr_build::is_relative_base(&resolved.base));
                 ferrite_ssr::SsrAdapter::render(&adapter, request, context).await
             }
         },

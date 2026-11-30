@@ -209,18 +209,26 @@ async fn render_into(
     routes: BTreeMap<String, String>,
     base: &str,
 ) -> Result<PrerenderReport> {
-    let base = crate::loader::with_trailing_slash(base);
+    let relative_base = crate::ssr_build::is_relative_base(base);
+    let base = if relative_base {
+        "./".into()
+    } else {
+        crate::loader::with_trailing_slash(base)
+    };
     let mut report = PrerenderReport {
         version: 1,
         base: base.clone(),
         routes: Vec::new(),
     };
     for (route, file) in routes {
-        let uri = if route == "/" {
+        let uri = if relative_base {
+            route.clone()
+        } else if route == "/" {
             base.clone()
         } else {
             format!("{}{}", base, route.trim_start_matches('/'))
         };
+        let asset_depth = file.matches('/').count();
         let response = adapter
             .render(
                 SsrHttpRequest {
@@ -231,6 +239,7 @@ async fn render_into(
                 },
                 SsrContext {
                     url: uri,
+                    asset_depth: Some(asset_depth),
                     ..Default::default()
                 },
             )

@@ -79,7 +79,11 @@ pub(crate) fn document_adapter(
             single.into_streaming_adapter(runtime.clone(), shell, base, streaming)?,
         ));
     }
-    let base = crate::loader::with_trailing_slash(base);
+    let base = if crate::ssr_build::is_relative_base(base) {
+        "/".into()
+    } else {
+        crate::loader::with_trailing_slash(base)
+    };
     Ok(Arc::new(FnAdapter::new(
         move |request: SsrHttpRequest, context| {
             let path = request.uri.split('?').next().unwrap_or(&request.uri);
