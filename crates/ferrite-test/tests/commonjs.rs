@@ -16,7 +16,8 @@ import conditional from './conditional.cjs';
 import nullValue from './null.cjs';
 import optional from './optional.cjs';
 import resolution from './resolve.cjs';
-window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default, optionalSame: namespace.optionalSame, optionalReexport, optional, resolution };
+import exportErrors from './export-errors.cjs';
+window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default, optionalSame: namespace.optionalSame, optionalReexport, optional, resolution, exportErrors };
 document.querySelector('#count').onclick = event => event.target.textContent = String(Number(event.target.textContent) + math.answer);
 "#),
         ("math.cjs", r#"
@@ -45,6 +46,13 @@ exports.default = 'inner-default';
             "resolve.cjs",
             "exports.present = require.resolve('./present.cjs'); exports.modulePresent = module.require.resolve('./present.cjs'); let missing = 'caught'; try { require.resolve('./missing-resolution.cjs'); missing = 'missed'; } catch (error) { if (!error || error.code !== 'MODULE_NOT_FOUND') throw error; } exports.missing = missing;",
         ),
+        (
+            "export-errors.cjs",
+            "let requireCode = 'missing'; try { require('limited/nope'); } catch (error) { requireCode = error && error.code; } let resolveCode = 'missing'; try { require.resolve('limited/nope'); } catch (error) { resolveCode = error && error.code; } let missingFileCode = 'missing'; try { require('broken/missing'); } catch (error) { missingFileCode = error && error.code; } module.exports = { requireCode, resolveCode, missingFileCode };",
+        ),
+        ("node_modules/limited/package.json", "{\"name\":\"limited\",\"exports\":{\".\":\"./index.js\"}}"),
+        ("node_modules/limited/index.js", "module.exports = { value: 'limited' };"),
+        ("node_modules/broken/package.json", "{\"name\":\"broken\",\"exports\":{\"./missing\":\"./missing.js\"}}"),
         ("data.json", "{\"answer\":42}"),
     ])
 }
@@ -294,7 +302,7 @@ async fn assert_result(page: &ferrite_e2e::Page, answer: u32) {
     let result: serde_json::Value = page.evaluate("window.result").await.unwrap();
     assert_eq!(
         result,
-        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default", "optionalSame": true, "optionalReexport": answer, "optional": "present", "resolution": { "present": "/present.cjs", "modulePresent": "/present.cjs", "missing": "caught" } })
+        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default", "optionalSame": true, "optionalReexport": answer, "optional": "present", "resolution": { "present": "/present.cjs", "modulePresent": "/present.cjs", "missing": "caught" }, "exportErrors": { "requireCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "resolveCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "missingFileCode": "MODULE_NOT_FOUND" } })
     );
     assert!(page.page_errors().is_empty(), "{:?}", page.page_errors());
 }

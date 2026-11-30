@@ -481,6 +481,28 @@ impl DevServer {
         .collect()
     }
 
+    fn node_resolution_error(error: &ferrite_core::FerriteError) -> (String, String) {
+        let raw = error.to_string();
+        let message = raw
+            .strip_prefix("resolve error: ")
+            .unwrap_or(&raw)
+            .to_string();
+        let code = if message.contains(" does not export `") {
+            "ERR_PACKAGE_PATH_NOT_EXPORTED"
+        } else if message.contains("invalid package") {
+            "ERR_INVALID_PACKAGE_CONFIG"
+        } else if message.contains("cannot resolve")
+            || message.contains("is not an existing file")
+            || message.contains("no locked dependency edge")
+            || message.contains("locked package")
+        {
+            "MODULE_NOT_FOUND"
+        } else {
+            "FERRITE_RESOLVE_001"
+        };
+        (code.into(), message)
+    }
+
     /// Convert CJS to an ESM wrapper (§18).
     pub(crate) async fn convert_cjs(
         &self,
@@ -529,6 +551,7 @@ impl DevServer {
             });
         }
         let mut targets = BTreeMap::new();
+        let mut resolution_errors = BTreeMap::new();
         let mut dependencies = module.dependencies.clone();
         let mut metadata = crate::types::CommonJsMetadata {
             names: analysis.named_exports,
@@ -553,8 +576,10 @@ impl DevServer {
                 Ok(resolved) => resolved,
                 // A require lexically protected by catch must fail when invoked,
                 // not while compiling the module; omitting its case preserves that.
-                Err(_) if caught => {
+                Err(error) if caught => {
                     dependencies.extend(self.missing_require_candidates(&module.id, specifier));
+                    resolution_errors
+                        .insert(specifier.clone(), Self::node_resolution_error(&error));
                     continue;
                 }
                 Err(error) => {
@@ -620,8 +645,10 @@ impl DevServer {
                     }
                     resolutions.insert(specifier.clone(), target);
                 }
-                Err(_) if caught => {
+                Err(error) if caught => {
                     dependencies.extend(self.missing_require_candidates(&module.id, specifier));
+                    resolution_errors
+                        .insert(specifier.clone(), Self::node_resolution_error(&error));
                 }
                 Err(error) => {
                     return Err(ferrite_core::FerriteError::Resolve(format!(
@@ -638,6 +665,7 @@ impl DevServer {
                 &module.code,
                 &targets,
                 &resolutions,
+                &resolution_errors,
                 sourcemap,
             )?
         } else {
@@ -660,6 +688,7 @@ impl DevServer {
                     &names,
                     &targets,
                     &resolutions,
+                    &resolution_errors,
                     sourcemap,
                 )?
             } else {

@@ -362,11 +362,13 @@ pub fn commonjs_factory(
     code: &str,
     dependencies: &BTreeMap<String, String>,
     resolutions: &BTreeMap<String, String>,
+    resolution_errors: &BTreeMap<String, (String, String)>,
     sourcemap: bool,
 ) -> Result<(String, Option<String>)> {
     let mut prefix = String::new();
     let mut cases = String::new();
     let mut resolve_cases = String::new();
+    let mut resolution_error_cases = String::new();
     for (index, (specifier, target)) in dependencies.iter().enumerate() {
         let specifier = serde_json::to_string(specifier)?;
         let target = serde_json::to_string(target)?;
@@ -382,11 +384,19 @@ pub fn commonjs_factory(
         let target = serde_json::to_string(target)?;
         resolve_cases.push_str(&format!("case {specifier}: return {target};\n"));
     }
+    for (specifier, (code, message)) in resolution_errors {
+        let specifier = serde_json::to_string(specifier)?;
+        let code = serde_json::to_string(code)?;
+        let message = serde_json::to_string(message)?;
+        resolution_error_cases.push_str(&format!(
+            "case {specifier}: throw Object.assign(new Error({message}), {{ code: {code} }});\n"
+        ));
+    }
     let module_id = ModuleId::new(id);
     let (file_path, _, _) = module_id.split_query_fragment();
     let file = serde_json::to_string(file_path)?;
     let dir = serde_json::to_string(file_path.rsplit_once('/').map_or("/", |(dir, _)| dir))?;
-    prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nrequire.resolve = function(specifier) {{ switch (specifier) {{\n{resolve_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }};\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
+    prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nrequire.resolve = function(specifier) {{ switch (specifier) {{\n{resolve_cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }};\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
     let suffix = format!("\n}}).call(module.exports, module, module.exports, require, {file}, {dir});\nmodule.loaded = true; return module.exports;\n}} catch (error) {{ __ferrite_cache = undefined; throw error; }}\n}}\n");
     let start = if code.starts_with("#!") {
         code.find('\n').unwrap_or(code.len())
@@ -440,9 +450,17 @@ pub fn commonjs_inline(
     names: &BTreeSet<String>,
     dependencies: &BTreeMap<String, String>,
     resolutions: &BTreeMap<String, String>,
+    resolution_errors: &BTreeMap<String, (String, String)>,
     sourcemap: bool,
 ) -> Result<(String, Option<String>)> {
-    let (factory, input_map) = commonjs_factory(id, code, dependencies, resolutions, sourcemap)?;
+    let (factory, input_map) = commonjs_factory(
+        id,
+        code,
+        dependencies,
+        resolutions,
+        resolution_errors,
+        sourcemap,
+    )?;
     let (output, outer_map) = crate::apply_text_edits(
         id,
         &factory,
@@ -631,6 +649,7 @@ mod tests {
             "/a.cjs?ferrite-cjs-factory",
             source,
             &BTreeMap::from([("./base".into(), "/base.cjs?ferrite-cjs-factory".into())]),
+            &BTreeMap::new(),
             &BTreeMap::new(),
             true,
         )
