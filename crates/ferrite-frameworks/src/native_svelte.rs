@@ -814,31 +814,22 @@ impl<'a> ClientCodegen<'a> {
             self.state_vars,
             self.proxied_states,
         )?;
+        let branch_prefix = self.var("branch");
+        let consequent_name = format!("{branch_prefix}_consequent");
+        let alternate_name = format!("{branch_prefix}_alternate");
         self.operations.push_str("\t{\n");
-        self.compile_branch_fragment(&block.consequent, "consequent")?;
+        self.compile_branch_fragment(&block.consequent, &consequent_name)?;
         let has_alternate = if let Some(alternate) = block.alternate.as_deref() {
             match alternate {
                 svelte_syntax::ast::modern::Alternate::Fragment(fragment) => {
                     if let Some(nested_block) = nested_else_if(fragment) {
-                        let nested_anchor = self.var("if");
-                        self.operations.push_str(&format!(
-                            "\t\tvar alternate = ($$anchor) => {{\n\t\t\tvar $$fragment_alternate = $.comment();\n\t\t\tvar {nested_anchor} = $.first_child($$fragment_alternate);\n"
-                        ));
-                        self.compile_if_contents(nested_block, &nested_anchor, true)?;
-                        self.operations
-                            .push_str("\t\t\t$.append($$anchor, $$fragment_alternate);\n\t\t};\n");
+                        self.compile_nested_if_alternate(nested_block, &alternate_name)?;
                     } else {
-                        self.compile_branch_fragment(fragment, "alternate")?;
+                        self.compile_branch_fragment(fragment, &alternate_name)?;
                     }
                 }
                 svelte_syntax::ast::modern::Alternate::IfBlock(nested_block) => {
-                    let nested_anchor = self.var("if");
-                    self.operations.push_str(&format!(
-                        "\t\tvar alternate = ($$anchor) => {{\n\t\t\tvar $$fragment_alternate = $.comment();\n\t\t\tvar {nested_anchor} = $.first_child($$fragment_alternate);\n"
-                    ));
-                    self.compile_if_contents(nested_block, &nested_anchor, true)?;
-                    self.operations
-                        .push_str("\t\t\t$.append($$anchor, $$fragment_alternate);\n\t\t};\n");
+                    self.compile_nested_if_alternate(nested_block, &alternate_name)?;
                 }
             }
             true
@@ -846,17 +837,34 @@ impl<'a> ClientCodegen<'a> {
             false
         };
         self.operations.push_str(&format!(
-            "\t\t$.if({variable}, ($$render) => {{\n\t\t\tif ({test}) $$render(consequent);"
+            "\t\t$.if({variable}, ($$render) => {{\n\t\t\tif ({test}) $$render({consequent_name});"
         ));
         if has_alternate {
             self.operations
-                .push_str(" else $$render(alternate, false);");
+                .push_str(&format!(" else $$render({alternate_name}, false);"));
         }
         if elseif {
             self.operations.push_str("\n\t\t}, true);\n\t}\n");
         } else {
             self.operations.push_str("\n\t\t});\n\t}\n");
         }
+        Ok(())
+    }
+
+    fn compile_nested_if_alternate(
+        &mut self,
+        nested_block: &svelte_syntax::ast::modern::IfBlock,
+        alternate_name: &str,
+    ) -> std::result::Result<(), String> {
+        let nested_anchor = self.var("if");
+        let fragment_var = format!("$$fragment_{alternate_name}");
+        self.operations.push_str(&format!(
+            "\t\tvar {alternate_name} = ($$anchor) => {{\n\t\t\tvar {fragment_var} = $.comment();\n\t\t\tvar {nested_anchor} = $.first_child({fragment_var});\n"
+        ));
+        self.compile_if_contents(nested_block, &nested_anchor, true)?;
+        self.operations.push_str(&format!(
+            "\t\t\t$.append($$anchor, {fragment_var});\n\t\t}};\n"
+        ));
         Ok(())
     }
 
@@ -3471,8 +3479,8 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         )
         .unwrap();
         assert!(client.code.contains("$.if("), "{}", client.code);
-        assert!(client.code.contains("var consequent"), "{}", client.code);
-        assert!(client.code.contains("var alternate"), "{}", client.code);
+        assert!(client.code.contains("_consequent ="), "{}", client.code);
+        assert!(client.code.contains("_alternate ="), "{}", client.code);
         let nested = compile_svelte_core(
             Path::new("/project"),
             request(
@@ -3517,5 +3525,17 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             "{}",
             server.code
         );
+    }
+    #[test]
+    fn sequential_if_blocks_do_not_share_branch_bindings() {
+        let source = "<script>let value = $state(0);</script>{#if value === 0}<p>zero</p>{/if}{#if value > 0}<p>positive</p>{/if}";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        let first = client.code.find("_consequent =").unwrap();
+        let second = client.code.rfind("_consequent =").unwrap();
+        assert_ne!(first, second, "{}", client.code);
     }
 }
