@@ -92,8 +92,13 @@ impl Analyzer<'_> {
             })
     }
     fn require_specifier(&self, expr: &Expression<'_>) -> Option<String> {
-        let Expression::CallExpression(call) = expr.without_parentheses() else {
-            return None;
+        let call = match expr.without_parentheses() {
+            Expression::CallExpression(call) => call,
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(call) => call,
+                _ => return None,
+            },
+            _ => return None,
         };
         let direct = self.global(&call.callee, "require");
         let module_require = call.callee.get_member_expr().is_some_and(|member| {
@@ -449,6 +454,18 @@ mod tests {
             .is_commonjs
         );
     }
+    #[test]
+    fn optional_static_require_reexports_are_discovered() {
+        for source in [
+            "module.exports = require?.('./dep');",
+            "module.exports = module.require?.('./dep');",
+            "module.exports = module?.require('./dep');",
+        ] {
+            let facts = analyze_commonjs("/reexport.cjs", source).unwrap();
+            assert_eq!(facts.reexports, BTreeSet::from(["./dep".into()]));
+        }
+    }
+
     #[test]
     fn unsupported_require_is_actionable() {
         for source in [
