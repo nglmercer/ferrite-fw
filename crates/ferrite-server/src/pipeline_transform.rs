@@ -492,6 +492,7 @@ impl DevServer {
         } else if message.contains("invalid package") {
             "ERR_INVALID_PACKAGE_CONFIG"
         } else if message.contains("cannot resolve")
+            || message.contains("is not an existing file")
             || message.contains("no locked dependency edge")
             || message.contains("locked package")
         {
