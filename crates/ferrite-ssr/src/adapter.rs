@@ -329,7 +329,22 @@ fn rewrite_tag_urls(tag: &str, depth: usize) -> String {
     let bytes = tag.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
+    let mut in_quote = None;
     while index < bytes.len() {
+        if let Some(quote) = in_quote {
+            output.push(bytes[index]);
+            if bytes[index] == quote {
+                in_quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(bytes[index], b'"' | b'\'') {
+            in_quote = Some(bytes[index]);
+            output.push(bytes[index]);
+            index += 1;
+            continue;
+        }
         if bytes[index].is_ascii_whitespace() {
             let mut attribute = index;
             while bytes.get(attribute).is_some_and(u8::is_ascii_whitespace) {
@@ -342,7 +357,7 @@ fn rewrite_tag_urls(tag: &str, depth: usize) -> String {
                     output.push(bytes[index]);
                     index += 1;
                 }
-                let (end, quoted) = match bytes.get(index) {
+                let (end, _quoted) = match bytes.get(index) {
                     Some(b'"' | b'\'') => {
                         let quote = bytes[index];
                         output.push(quote);
@@ -369,9 +384,6 @@ fn rewrite_tag_urls(tag: &str, depth: usize) -> String {
                     output.extend_from_slice(&bytes[index..end]);
                 }
                 index = end;
-                if quoted {
-                    continue;
-                }
                 continue;
             }
         }
