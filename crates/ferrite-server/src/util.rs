@@ -14,7 +14,7 @@ pub(crate) fn is_direct_css_query(query: Option<&str>) -> bool {
 }
 
 /// True when the module must be served as raw bytes.
-pub(crate) fn is_raw_asset(path: &str, module_type: &ModuleType, query: Option<&str>) -> bool {
+pub(crate) fn is_raw_asset(_path: &str, module_type: &ModuleType, query: Option<&str>) -> bool {
     if query.is_some_and(|query| {
         query.split('&').any(|part| {
             matches!(
@@ -28,7 +28,7 @@ pub(crate) fn is_raw_asset(path: &str, module_type: &ModuleType, query: Option<&
     matches!(
         module_type,
         ModuleType::Asset | ModuleType::Wasm | ModuleType::Data
-    ) || is_binary_extension(path)
+    )
 }
 
 /// True for binary extensions served verbatim.
