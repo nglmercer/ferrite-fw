@@ -525,7 +525,6 @@ pub fn commonjs_json_factory(
     let (file_path, _, _) = module_id.split_query_fragment();
     let cache_key = serde_json::to_string(&logical_commonjs_id(id))?;
     let file = serde_json::to_string(file_path)?;
-    let source = serde_json::to_string(&code[span.start as usize..span.end as usize])?;
     crate::apply_text_edits(
         id,
         code,
@@ -534,7 +533,7 @@ pub fn commonjs_json_factory(
             (
                 span.end as usize,
                 code.len(),
-                format!(";\nvar __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nvar __ferrite_json_text = {source};\nvar __ferrite_json_initial = true;\ndelete __ferrite_cache[__ferrite_cache_key];\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_existing = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_existing) return __ferrite_existing.exports;\nvar exports_value = __ferrite_json_initial ? __ferrite_json : JSON.parse(__ferrite_json_text);\n__ferrite_json_initial = false;\nvar module = __ferrite_cache[__ferrite_cache_key] = {{ exports: exports_value, id: {file}, filename: {file}, loaded: true }};\nreturn module.exports;\n}}\n"),
+                format!(";\nvar __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nvar __ferrite_json_initial = true;\ndelete __ferrite_cache[__ferrite_cache_key];\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_existing = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_existing) return __ferrite_existing.exports;\nvar exports_value = __ferrite_json_initial ? __ferrite_json : (typeof structuredClone === 'function' ? structuredClone(__ferrite_json) : __ferrite_json);\n__ferrite_json_initial = false;\nvar module = __ferrite_cache[__ferrite_cache_key] = {{ exports: exports_value, id: {file}, filename: {file}, loaded: true }};\nreturn module.exports;\n}}\n"),
             ),
         ],
         sourcemap,
