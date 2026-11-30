@@ -20,6 +20,10 @@ pub const CJS_REQUIRE_EXPORT: &str = "__ferrite_cjs_require__";
 pub struct CommonJsAnalysis {
     pub is_commonjs: bool,
     pub requires: BTreeSet<String>,
+    /// Literal requires lexically inside a `try` block with a `catch` handler.
+    /// Resolution failures for these are emitted as runtime require errors so
+    /// user catch blocks can provide the same fallback behavior as Node.
+    pub caught_requires: BTreeSet<String>,
     pub named_exports: BTreeSet<String>,
     pub reexports: BTreeSet<String>,
     /// Unsupported global require references, with source byte locations.
@@ -45,6 +49,7 @@ pub fn analyze_commonjs(id: &str, code: &str) -> Result<CommonJsAnalysis> {
         analysis: CommonJsAnalysis::default(),
         allowed_require: BTreeSet::new(),
         require_refs: Vec::new(),
+        protected_try_depth: 0,
     };
     visitor.visit_program(&parsed.program);
     for span in visitor.require_refs {
@@ -56,6 +61,9 @@ pub fn analyze_commonjs(id: &str, code: &str) -> Result<CommonJsAnalysis> {
             ));
         }
     }
+    for specifier in visitor.analysis.requires.clone() {
+        visitor.analysis.caught_requires.remove(&specifier);
+    }
     visitor.analysis.named_exports.remove("default");
     visitor.analysis.named_exports.remove(CJS_REQUIRE_EXPORT);
     Ok(visitor.analysis)
@@ -66,6 +74,7 @@ struct Analyzer<'s> {
     analysis: CommonJsAnalysis,
     allowed_require: BTreeSet<usize>,
     require_refs: Vec<usize>,
+    protected_try_depth: usize,
 }
 impl Analyzer<'_> {
     fn global(&self, expr: &Expression<'_>, name: &str) -> bool {
@@ -91,6 +100,14 @@ impl Analyzer<'_> {
                         .is_some_and(|name| name == "exports")
             })
     }
+    fn record_require(&mut self, specifier: &str) {
+        if self.protected_try_depth > 0 {
+            self.analysis.caught_requires.insert(specifier.into());
+        } else {
+            self.analysis.requires.insert(specifier.into());
+        }
+    }
+
     fn require_specifier(&self, expr: &Expression<'_>) -> Option<String> {
         let call = match expr.without_parentheses() {
             Expression::CallExpression(call) => call,
@@ -156,10 +173,10 @@ impl<'a> Visit<'a> for Analyzer<'_> {
                     "require needs exactly one static string argument".into(),
                 ));
             } else if let Argument::StringLiteral(specifier) = &call.arguments[0] {
-                if specifier.value.ends_with(".node") {
+                if specifier.value.ends_with(".node") && self.protected_try_depth == 0 {
                     self.analysis.unsupported.push((call.span.start as usize, "native .node addons are unavailable in the browser/embedded module pipeline; use an explicitly configured Node runtime".into()));
                 }
-                self.analysis.requires.insert(specifier.value.to_string());
+                self.record_require(&specifier.value);
             } else {
                 self.analysis.unsupported.push((call.span.start as usize, "dynamic require is unavailable; use a literal require('package') or an ESM import".into()));
             }
@@ -176,10 +193,10 @@ impl<'a> Visit<'a> for Analyzer<'_> {
                     "module.require needs exactly one static string argument".into(),
                 ));
             } else if let Argument::StringLiteral(specifier) = &call.arguments[0] {
-                if specifier.value.ends_with(".node") {
+                if specifier.value.ends_with(".node") && self.protected_try_depth == 0 {
                     self.analysis.unsupported.push((call.span.start as usize, "native .node addons are unavailable in the browser/embedded module pipeline; use an explicitly configured Node runtime".into()));
                 }
-                self.analysis.requires.insert(specifier.value.to_string());
+                self.record_require(&specifier.value);
             } else {
                 self.analysis.unsupported.push((call.span.start as usize, "dynamic module.require is unavailable; use a literal module.require('package') or an ESM import".into()));
             }
@@ -239,6 +256,22 @@ impl<'a> Visit<'a> for Analyzer<'_> {
         }
         walk::walk_assignment_expression(self, assignment);
     }
+    fn visit_try_statement(&mut self, statement: &TryStatement<'a>) {
+        if statement.handler.is_some() {
+            self.protected_try_depth += 1;
+        }
+        self.visit_block_statement(&statement.block);
+        if statement.handler.is_some() {
+            self.protected_try_depth -= 1;
+        }
+        if let Some(handler) = &statement.handler {
+            self.visit_catch_clause(handler);
+        }
+        if let Some(finalizer) = &statement.finalizer {
+            self.visit_block_statement(finalizer);
+        }
+    }
+
     fn visit_unary_expression(&mut self, expr: &UnaryExpression<'a>) {
         if expr.operator == oxc_syntax::operator::UnaryOperator::Typeof
             && self.global(&expr.argument, "require")
@@ -412,6 +445,7 @@ mod tests {
         const optionalAccess = module?.require('./optional-access');
         const optionalCall = module.require?.('./optional-call');
         const optionalDirect = require?.('./optional-direct');
+        try { require('./optional'); } catch {}
         exports.answer = a;
         module['exports']['hyphen-name'] = b;
         Object.defineProperty(exports, 'getter', { get() { return 1; } });
@@ -430,6 +464,7 @@ mod tests {
                 "./optional-direct".into(),
             ])
         );
+        assert_eq!(facts.caught_requires, BTreeSet::from(["./optional".into()]));
         assert_eq!(
             facts.named_exports,
             BTreeSet::from(
@@ -454,6 +489,20 @@ mod tests {
             .is_commonjs
         );
     }
+    #[test]
+    fn caught_native_require_can_fall_back_at_runtime() {
+        let facts = analyze_commonjs(
+            "/optional-native.cjs",
+            "try { require('./binding.node'); } catch { module.exports = 'fallback'; }",
+        )
+        .unwrap();
+        assert_eq!(
+            facts.caught_requires,
+            BTreeSet::from(["./binding.node".into()])
+        );
+        validate_commonjs("/optional-native.cjs", "", &facts).unwrap();
+    }
+
     #[test]
     fn optional_static_require_reexports_are_discovered() {
         for source in [

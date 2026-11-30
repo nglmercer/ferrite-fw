@@ -510,8 +510,13 @@ impl DevServer {
             names: analysis.named_exports,
             reexports: Vec::new(),
         };
-        for specifier in &analysis.requires {
-            let resolved = self
+        for specifier in analysis
+            .requires
+            .iter()
+            .chain(analysis.caught_requires.iter())
+        {
+            let caught = analysis.caught_requires.contains(specifier);
+            let resolved = match self
                 .resolve_id_with_kind(
                     ctx,
                     specifier,
@@ -520,13 +525,22 @@ impl DevServer {
                     ResolveKind::Require,
                 )
                 .await
-                .map_err(|error| {
-                    ferrite_core::FerriteError::Resolve(format!(
+            {
+                Ok(resolved) => resolved,
+                // A require lexically protected by catch must fail when invoked,
+                // not while compiling the module; omitting its case preserves that.
+                Err(_) if caught => continue,
+                Err(error) => {
+                    return Err(ferrite_core::FerriteError::Resolve(format!(
                         "cannot resolve require({specifier:?}) from {}: {error}",
                         module.id.0
-                    ))
-                })?;
+                    )));
+                }
+            };
             if resolved.external {
+                if caught {
+                    continue;
+                }
                 return Err(ferrite_core::FerriteError::Resolve(format!("require({specifier:?}) in {} resolves to an external module; this pipeline needs a synchronous factory, not an unprovided Node builtin", module.id.0)));
             }
             let target = if resolved.id.0.starts_with('\0') {
@@ -539,6 +553,9 @@ impl DevServer {
                 .next()
                 .is_some_and(|path| path.ends_with(".node"))
             {
+                if caught {
+                    continue;
+                }
                 return Err(ferrite_core::FerriteError::Resolve(format!("native addon {target} is unavailable in the browser/embedded pipeline; use an explicitly configured Node runtime")));
             }
             targets.insert(specifier.clone(), commonjs_factory_id(&target));
