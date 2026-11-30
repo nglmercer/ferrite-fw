@@ -152,6 +152,10 @@ mod tests {
     fn link_direct_rewrite() {
         let html = "<link rel=\"stylesheet\" href=\"/style.css\">";
         assert!(rewrite_link_direct(html).contains("/style.css?direct"));
+        assert!(
+            rewrite_link_direct("<link rel=\"stylesheet\" href=\"/style.css#theme\">")
+                .contains("/style.css?direct#theme")
+        );
     }
 
     #[test]

@@ -165,7 +165,8 @@ pub(crate) fn rewrite_link_direct(html: &str) -> String {
             let (pre, href, post) = (&captures[1], &captures[2], &captures[3]);
             let is_stylesheet = pre.contains("stylesheet") || post.contains("stylesheet");
             if is_stylesheet && !href.contains('?') && !href.starts_with("http") {
-                format!("<link{pre}href=\"{href}?direct\"{post}>")
+                let href = ModuleId::new(href).with_query_flag("direct").0;
+                format!("<link{pre}href=\"{href}\"{post}>")
             } else {
                 captures[0].to_string()
             }

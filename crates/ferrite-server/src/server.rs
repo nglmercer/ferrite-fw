@@ -329,10 +329,9 @@ impl DevServer {
                 } else {
                     id.clone()
                 };
-                format!(
-                    "{browser_id}{}direct",
-                    if id.contains('?') { "&" } else { "?" }
-                )
+                ferrite_core::ModuleId::new(browser_id)
+                    .with_query_flag("direct")
+                    .0
             })
             .collect();
         let modules: Vec<_> = modules
