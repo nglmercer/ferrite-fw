@@ -1822,7 +1822,7 @@ function readCount() { return count * 2 }
         );
         *component = component.replace(
             "</button>",
-            "</button>{#if count > 0}<p id=\"if-result\">visible {count}</p>{:else}<p id=\"if-result\">hidden</p>{/if}",
+            "</button>{#if count > 0}<p id=\"if-result\">visible {count}</p>{:else}<p id=\"if-result\">hidden</p>{/if}<span id=\"after-if\">after</span>",
         );
         assert!(component.contains("onclick={increment}"), "{component}");
         let inputs: Vec<_> = generated
@@ -1922,6 +1922,12 @@ function readCount() { return count * 2 }
                 .await
                 .unwrap(),
             "hidden"
+        );
+        assert_eq!(
+            page.evaluate::<String>("document.querySelector('#after-if').textContent")
+                .await
+                .unwrap(),
+            "after"
         );
         page.locator("#counter").click().await.unwrap();
         page.wait_for_function(

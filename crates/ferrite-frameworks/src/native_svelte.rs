@@ -200,6 +200,13 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
         if template.trim().is_empty() {
             return Err(error("component template is empty".into()));
         }
+        let trailing_static =
+            trailing_static_hydration_nodes(&significant_nodes(&root_ast.fragment));
+        if trailing_static > 0 {
+            client
+                .operations
+                .push_str(&hydration_next_operation(trailing_static));
+        }
         let mut output = String::from("import 'svelte/internal/disclose-version';\nimport * as $ from 'svelte/internal/client';\n");
         output.push_str(&module_script.imports);
         output.push_str(&script.client_imports);
@@ -830,6 +837,12 @@ impl<'a> ClientCodegen<'a> {
                 self.operations.push_str(line);
                 self.operations.push('\n');
             }
+            let trailing_static = trailing_static_hydration_nodes(&branch_nodes);
+            if trailing_static > 0 {
+                self.operations.push('\t');
+                self.operations
+                    .push_str(&hydration_next_operation(trailing_static));
+            }
             self.operations.push_str(&format!(
                 "\t\t\t$.append($$anchor, {fragment_var});\n\t\t}};\n"
             ));
@@ -1176,6 +1189,37 @@ fn significant_nodes(fragment: &Fragment) -> Vec<TemplateNode<'_>> {
         output.push(TemplateNode::Node(node));
     }
     output
+}
+
+fn trailing_static_hydration_nodes(nodes: &[TemplateNode<'_>]) -> usize {
+    let mut trailing = 0;
+    let mut saw_traversed = false;
+    for node in nodes.iter().rev() {
+        let traverses = match node {
+            TemplateNode::Node(Node::RegularElement(element)) => element_needs_dynamic(element),
+            TemplateNode::Node(Node::IfBlock(_)) => true,
+            TemplateNode::Node(Node::ExpressionTag(_)) => true,
+            _ => false,
+        };
+        if traverses {
+            saw_traversed = true;
+            break;
+        }
+        trailing += 1;
+    }
+    if saw_traversed {
+        trailing
+    } else {
+        trailing.saturating_sub(1)
+    }
+}
+
+fn hydration_next_operation(count: usize) -> String {
+    if count == 1 {
+        "\t$.next();\n".to_string()
+    } else {
+        format!("\t$.next({count});\n")
+    }
 }
 
 fn access(parent: &str, index: usize, root: bool) -> String {
