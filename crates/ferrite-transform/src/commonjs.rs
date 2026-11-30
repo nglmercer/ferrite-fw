@@ -313,6 +313,19 @@ impl<'a> Visit<'a> for Analyzer<'_> {
         }
         walk::walk_assignment_expression(self, assignment);
     }
+    fn visit_member_expression(&mut self, member: &MemberExpression<'a>) {
+        if member
+            .static_property_name()
+            .is_some_and(|name| name == "cache")
+            && self.global(member.object(), "require")
+        {
+            if let Expression::Identifier(identifier) = member.object().without_parentheses() {
+                self.allowed_require.insert(identifier.span.start as usize);
+            }
+        }
+        walk::walk_member_expression(self, member);
+    }
+
     fn visit_try_statement(&mut self, statement: &TryStatement<'a>) {
         if statement.handler.is_some() {
             self.protected_try_depth += 1;
@@ -355,6 +368,14 @@ pub fn commonjs_factory_id(id: &str) -> String {
     ModuleId::new(id).with_query_flag(CJS_FACTORY_QUERY).0
 }
 
+fn logical_commonjs_id(id: &str) -> String {
+    let module_id = ModuleId::new(id);
+    module_id
+        .without_query_flag(CJS_FACTORY_QUERY)
+        .unwrap_or(module_id)
+        .0
+}
+
 /// Wrap the original body without touching comments, strings or scoped calls.
 /// `dependencies` maps literal require strings to factory URLs.
 pub fn commonjs_factory(
@@ -394,10 +415,12 @@ pub fn commonjs_factory(
     }
     let module_id = ModuleId::new(id);
     let (file_path, _, _) = module_id.split_query_fragment();
+    let cache_id = logical_commonjs_id(id);
+    let cache_key = serde_json::to_string(&cache_id)?;
     let file = serde_json::to_string(file_path)?;
     let dir = serde_json::to_string(file_path.rsplit_once('/').map_or("/", |(dir, _)| dir))?;
-    prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nrequire.resolve = function(specifier) {{ switch (specifier) {{\n{resolve_cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }};\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
-    let suffix = format!("\n}}).call(module.exports, module, module.exports, require, {file}, {dir});\nmodule.loaded = true; return module.exports;\n}} catch (error) {{ __ferrite_cache = undefined; throw error; }}\n}}\n");
+    prefix.push_str(&format!("var __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_existing = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_existing) return __ferrite_existing.exports;\nvar module = __ferrite_cache[__ferrite_cache_key] = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nrequire.resolve = function(specifier) {{ switch (specifier) {{\n{resolve_cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }};\nrequire.cache = __ferrite_cache;\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
+    let suffix = format!("\n}}).call(module.exports, module, module.exports, require, {file}, {dir});\nmodule.loaded = true; return module.exports;\n}} catch (error) {{ if (__ferrite_cache[__ferrite_cache_key] === module) delete __ferrite_cache[__ferrite_cache_key]; throw error; }}\n}}\n");
     let start = if code.starts_with("#!") {
         code.find('\n').unwrap_or(code.len())
     } else {
@@ -498,6 +521,10 @@ pub fn commonjs_json_factory(
     };
     use oxc_span::GetSpan;
     let span = expression.span();
+    let module_id = ModuleId::new(id);
+    let (file_path, _, _) = module_id.split_query_fragment();
+    let cache_key = serde_json::to_string(&logical_commonjs_id(id))?;
+    let file = serde_json::to_string(file_path)?;
     crate::apply_text_edits(
         id,
         code,
@@ -506,7 +533,7 @@ pub fn commonjs_json_factory(
             (
                 span.end as usize,
                 code.len(),
-                format!(";\nexport function {CJS_REQUIRE_EXPORT}() {{ return __ferrite_json; }}\n"),
+                format!(";\nvar __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_existing = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_existing) return __ferrite_existing.exports;\nvar module = __ferrite_cache[__ferrite_cache_key] = {{ exports: JSON.parse(JSON.stringify(__ferrite_json)), id: {file}, filename: {file}, loaded: true }};\nreturn module.exports;\n}}\n"),
             ),
         ],
         sourcemap,

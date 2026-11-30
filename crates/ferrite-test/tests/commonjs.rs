@@ -17,7 +17,8 @@ import nullValue from './null.cjs';
 import optional from './optional.cjs';
 import resolution from './resolve.cjs';
 import exportErrors from './export-errors.cjs';
-window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default, optionalSame: namespace.optionalSame, optionalReexport, optional, resolution, exportErrors };
+import cacheResult from './cache.cjs';
+window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default, optionalSame: namespace.optionalSame, optionalReexport, optional, resolution, exportErrors, cacheResult };
 document.querySelector('#count').onclick = event => event.target.textContent = String(Number(event.target.textContent) + math.answer);
 "#),
         ("math.cjs", r#"
@@ -29,6 +30,7 @@ Object.defineProperty(exports, 'getter', { get() { return 7; } });
 Object.assign(module.exports, { extra: true });
 exports.__esModule = true;
 exports.default = 'inner-default';
+exports.json = json;
 "#),
         ("barrel.cjs", "module.exports = module.require('./math.cjs'); module.exports.optionalSame = module?.require('./math.cjs') === module.exports;"),
         ("optional-barrel.cjs", "module.exports = module.require?.('./math.cjs');"),
@@ -45,6 +47,11 @@ exports.default = 'inner-default';
         (
             "resolve.cjs",
             "exports.present = require.resolve('./present.cjs'); exports.modulePresent = module.require.resolve('./present.cjs'); let missing = 'caught'; try { require.resolve('./missing-resolution.cjs'); missing = 'missed'; } catch (error) { if (!error || error.code !== 'MODULE_NOT_FOUND') throw error; } exports.missing = missing;",
+        ),
+        ("cache-target.cjs", "globalThis.cacheLoads = (globalThis.cacheLoads || 0) + 1; exports.value = globalThis.cacheLoads;"),
+        (
+            "cache.cjs",
+            "const resolved = require.resolve('./cache-target.cjs'); exports.initial = require('./cache-target.cjs').value; exports.sameEntry = require.cache[resolved] && require.cache[resolved].exports === require('./cache-target.cjs'); delete require.cache[resolved]; exports.reloaded = require('./cache-target.cjs').value; exports.cacheHit = require.cache[resolved].exports === require('./cache-target.cjs'); exports.sharedAcrossFactories = require('./data.json') === require('./math.cjs').json; const jsonBefore = require('./data.json'); delete require.cache[require.resolve('./data.json')]; exports.jsonReloaded = require('./data.json') !== jsonBefore;",
         ),
         (
             "export-errors.cjs",
@@ -90,7 +97,7 @@ async fn maps_exports_cache_and_library_parity() {
         .await
         .unwrap();
     assert!(factory.map.is_some());
-    assert_eq!(factory.commonjs.unwrap().names.len(), 5);
+    assert_eq!(factory.commonjs.unwrap().names.len(), 6);
     let optional_factory_id = "/optional.cjs?ferrite-cjs-factory";
     let before_optional = server
         .pipeline_module(&ModuleId::new(optional_factory_id), None, "client")
@@ -302,7 +309,7 @@ async fn assert_result(page: &ferrite_e2e::Page, answer: u32) {
     let result: serde_json::Value = page.evaluate("window.result").await.unwrap();
     assert_eq!(
         result,
-        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default", "optionalSame": true, "optionalReexport": answer, "optional": "present", "resolution": { "present": "/present.cjs", "modulePresent": "/present.cjs", "missing": "caught" }, "exportErrors": { "requireCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "resolveCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "missingFileCode": "MODULE_NOT_FOUND" } })
+        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default", "optionalSame": true, "optionalReexport": answer, "optional": "present", "resolution": { "present": "/present.cjs", "modulePresent": "/present.cjs", "missing": "caught" }, "exportErrors": { "requireCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "resolveCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "missingFileCode": "MODULE_NOT_FOUND" }, "cacheResult": { "initial": 1, "sameEntry": true, "reloaded": 2, "cacheHit": true, "sharedAcrossFactories": true, "jsonReloaded": true } })
     );
     assert!(page.page_errors().is_empty(), "{:?}", page.page_errors());
 }
