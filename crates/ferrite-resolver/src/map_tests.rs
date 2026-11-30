@@ -183,7 +183,7 @@ fn imports_use_nearest_scope_conditions_exact_files_and_circular_alias_bounds() 
             .unwrap()
             .id
             .0,
-        "/esm.js?type=import#hash&raw"
+        "/esm.js?raw&type=import#hash"
     );
     assert_eq!(
         resolve(&resolver, "/entry.js", "#fragment", ResolveKind::Import)
@@ -439,6 +439,6 @@ fn export_target_query_suffixes_are_module_identity_not_filenames() {
             .unwrap()
             .id
             .0,
-        "/node_modules/pkg/index.js?target=export#hash&raw"
+        "/node_modules/pkg/index.js?raw&target=export#hash"
     );
 }

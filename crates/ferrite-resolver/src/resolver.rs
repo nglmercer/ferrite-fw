@@ -45,7 +45,7 @@ fn merge_mapped_query(suffix: Option<&str>, query: Option<&str>) -> Option<Strin
     });
     match (mapped, query) {
         (Some(mapped), Some(query)) if !mapped.is_empty() && !query.is_empty() => {
-            Some(format!("{mapped}&{query}"))
+            Some(format!("{query}&{mapped}"))
         }
         (Some(mapped), _) if !mapped.is_empty() => Some(mapped),
         (_, Some(query)) if !query.is_empty() => Some(query.to_string()),
