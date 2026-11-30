@@ -190,7 +190,19 @@ fn imports_use_nearest_scope_conditions_exact_files_and_circular_alias_bounds() 
             .unwrap()
             .id
             .0,
-        "/esm.js?#hash"
+        "/esm.js#hash"
+    );
+    assert_eq!(
+        resolve(
+            &resolver,
+            "/entry.js",
+            "#query?raw#importer",
+            ResolveKind::Import
+        )
+        .unwrap()
+        .id
+        .0,
+        "/esm.js?raw&type=import#importer"
     );
     assert!(
         resolve(&resolver, "/entry.js", "#dependency", ResolveKind::Import)

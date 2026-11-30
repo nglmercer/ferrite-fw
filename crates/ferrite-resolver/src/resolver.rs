@@ -35,22 +35,51 @@ pub struct Resolver {
     pub lockfile: PathBuf,
 }
 
-fn merge_mapped_query(suffix: Option<&str>, query: Option<&str>) -> Option<String> {
-    let mapped = suffix.map(|suffix| {
-        if let Some(query) = suffix.strip_prefix('?') {
-            query.to_string()
-        } else {
-            suffix.to_string()
+fn suffix_parts(suffix: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let Some(suffix) = suffix else {
+        return (None, None);
+    };
+    let fragment = suffix.find('#').map(|index| &suffix[index + 1..]);
+    let query = suffix
+        .strip_prefix('?')
+        .map(|rest| rest.split('#').next().unwrap_or(rest));
+    (query, fragment)
+}
+
+fn render_suffix(query: Option<&str>, fragment: Option<&str>) -> Option<String> {
+    let mut rendered = String::new();
+    if let Some(query) = query {
+        if !query.is_empty() {
+            rendered.push('?');
+            rendered.push_str(query);
         }
-    });
-    match (mapped, query) {
-        (Some(mapped), Some(query)) if !mapped.is_empty() && !query.is_empty() => {
-            Some(format!("{query}&{mapped}"))
-        }
-        (Some(mapped), _) if !mapped.is_empty() => Some(mapped),
-        (_, Some(query)) if !query.is_empty() => Some(query.to_string()),
-        _ => None,
     }
+    if let Some(fragment) = fragment {
+        if !fragment.is_empty() {
+            rendered.push('#');
+            rendered.push_str(fragment);
+        }
+    }
+    (!rendered.is_empty()).then_some(rendered)
+}
+
+fn merge_mapped_query(
+    target_suffix: Option<&str>,
+    importer_suffix: Option<&str>,
+) -> Option<String> {
+    let (target_query, target_fragment) = suffix_parts(target_suffix);
+    let (importer_query, importer_fragment) = suffix_parts(importer_suffix);
+    let query = match (importer_query, target_query) {
+        (Some(importer), Some(target)) if !importer.is_empty() && !target.is_empty() => {
+            Some(format!("{importer}&{target}"))
+        }
+        (Some(importer), _) if !importer.is_empty() => Some(importer.to_string()),
+        (_, Some(target)) if !target.is_empty() => Some(target.to_string()),
+        _ => None,
+    };
+    // A specifier can carry only one fragment. The importing specifier is the
+    // outer URL and therefore takes precedence over the mapped target default.
+    render_suffix(query.as_deref(), importer_fragment.or(target_fragment))
 }
 
 impl Resolver {
