@@ -1061,6 +1061,7 @@ impl<'a> ClientCodegen<'a> {
                 let last_dynamic = significant.iter().rposition(|node| match node {
                     TemplateNode::Node(Node::ExpressionTag(_)) => true,
                     TemplateNode::Node(Node::RegularElement(child)) => element_needs_dynamic(child),
+                    TemplateNode::Node(Node::IfBlock(_)) => true,
                     _ => false,
                 });
                 if last_dynamic.is_some_and(|index| index + 1 < significant.len()) {
@@ -1388,6 +1389,7 @@ fn element_needs_dynamic_children(element: &RegularElement) -> bool {
     element.fragment.nodes.iter().any(|node| match node {
         Node::ExpressionTag(_) => true,
         Node::RegularElement(child) => element_needs_dynamic(child),
+        Node::IfBlock(_) => true,
         _ => false,
     })
 }
@@ -3471,6 +3473,15 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         assert!(client.code.contains("$.if("), "{}", client.code);
         assert!(client.code.contains("var consequent"), "{}", client.code);
         assert!(client.code.contains("var alternate"), "{}", client.code);
+        let nested = compile_svelte_core(
+            Path::new("/project"),
+            request(
+                CompileTarget::Client,
+                "<script>let show = $state(true);</script><div>{#if show}<p>yes</p>{/if}</div>",
+            ),
+        )
+        .unwrap();
+        assert!(nested.code.contains("$.child(el_"), "{}", nested.code);
         let server = compile_svelte_core(
             Path::new("/project"),
             request(CompileTarget::Server, source),
