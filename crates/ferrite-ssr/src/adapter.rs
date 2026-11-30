@@ -381,6 +381,23 @@ fn rewrite_tag_urls(tag: &str, depth: usize) -> String {
     String::from_utf8(output).expect("rewritten HTML attribute remains UTF-8")
 }
 
+fn is_base_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'<' || bytes[1] == b'/' {
+        return false;
+    }
+    let mut end = 1;
+    while bytes
+        .get(end)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+    {
+        end += 1;
+    }
+    bytes
+        .get(1..end)
+        .is_some_and(|name| name.eq_ignore_ascii_case(b"base"))
+}
+
 fn rewrite_relative_shell_urls(shell: &str, depth: usize) -> String {
     let mut output = String::with_capacity(shell.len());
     let mut remaining = shell;
@@ -392,7 +409,11 @@ fn rewrite_relative_shell_urls(shell: &str, depth: usize) -> String {
             return output;
         };
         let tag_text = &tag[..=end];
-        output.push_str(&rewrite_tag_urls(tag_text, depth));
+        if is_base_tag(tag_text) {
+            output.push_str(tag_text);
+        } else {
+            output.push_str(&rewrite_tag_urls(tag_text, depth));
+        }
         remaining = &tag[end + 1..];
     }
     output.push_str(remaining);
@@ -674,7 +695,7 @@ mod rquickjs_tests {
             Arc::new(ferrite_runtime::quickjs::QuickJsRuntime::with_defaults());
         let adapter = JsSsrAdapter::new_graph(runtime, graph)
             .unwrap()
-            .with_shell("<head></head><body><script src='./assets/app.js'></script><img src=./assets/icon.png><!--ssr-outlet--></body>")
+            .with_shell("<head><base href=\"./\"></head><body><script src='./assets/app.js'></script><img src=./assets/icon.png><!--ssr-outlet--></body>")
             .with_relative_base_assets(true);
         let response = adapter
             .render(
@@ -696,6 +717,7 @@ mod rquickjs_tests {
         };
         assert!(html.contains("src='../assets/app.js'"), "{html}");
         assert!(html.contains("src=../assets/icon.png"), "{html}");
+        assert!(html.contains("<base href=\"./\">"), "{html}");
         assert!(
             html.contains("href=\"../ssr-assets/assets/app.css\""),
             "{html}"
