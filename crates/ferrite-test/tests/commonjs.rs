@@ -10,10 +10,11 @@ fn fixture() -> TempProject {
         ("main.js", r#"
 import math, { answer, 'hyphen-name' as hyphen, getter, extra } from './math.cjs';
 import * as namespace from './barrel.cjs';
+import { answer as optionalReexport } from './optional-barrel.cjs';
 import cycle from './a.cjs';
 import conditional from './conditional.cjs';
 import nullValue from './null.cjs';
-window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default };
+window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default, optionalSame: namespace.optionalSame, optionalReexport };
 document.querySelector('#count').onclick = event => event.target.textContent = String(Number(event.target.textContent) + math.answer);
 "#),
         ("math.cjs", r#"
@@ -26,7 +27,8 @@ Object.assign(module.exports, { extra: true });
 exports.__esModule = true;
 exports.default = 'inner-default';
 "#),
-        ("barrel.cjs", "module.exports = require('./math.cjs');"),
+        ("barrel.cjs", "module.exports = module.require('./math.cjs'); module.exports.optionalSame = module?.require('./math.cjs') === module.exports;"),
+        ("optional-barrel.cjs", "module.exports = module.require?.('./math.cjs');"),
         ("a.cjs", "exports.name = 'a'; const b = require('./b.cjs'); exports.peer = b.seen;"),
         ("b.cjs", "exports.seen = require('./a.cjs').name;"),
         ("conditional.cjs", "module.exports = false ? require('./unused.cjs') : 3;"),
@@ -259,7 +261,7 @@ async fn assert_result(page: &ferrite_e2e::Page, answer: u32) {
     let result: serde_json::Value = page.evaluate("window.result").await.unwrap();
     assert_eq!(
         result,
-        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default" })
+        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default", "optionalSame": true, "optionalReexport": answer })
     );
     assert!(page.page_errors().is_empty(), "{:?}", page.page_errors());
 }

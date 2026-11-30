@@ -92,10 +92,22 @@ impl Analyzer<'_> {
             })
     }
     fn require_specifier(&self, expr: &Expression<'_>) -> Option<String> {
-        let Expression::CallExpression(call) = expr.without_parentheses() else {
-            return None;
+        let call = match expr.without_parentheses() {
+            Expression::CallExpression(call) => call,
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::CallExpression(call) => call,
+                _ => return None,
+            },
+            _ => return None,
         };
-        if !self.global(&call.callee, "require") || call.arguments.len() != 1 {
+        let direct = self.global(&call.callee, "require");
+        let module_require = call.callee.get_member_expr().is_some_and(|member| {
+            self.global(member.object(), "module")
+                && member
+                    .static_property_name()
+                    .is_some_and(|name| name == "require")
+        });
+        if !(direct || module_require) || call.arguments.len() != 1 {
             return None;
         }
         match &call.arguments[0] {
@@ -138,7 +150,7 @@ impl<'a> Visit<'a> for Analyzer<'_> {
             if let Expression::Identifier(identifier) = call.callee.without_parentheses() {
                 self.allowed_require.insert(identifier.span.start as usize);
             }
-            if call.optional || call.arguments.len() != 1 {
+            if call.arguments.len() != 1 {
                 self.analysis.unsupported.push((
                     call.span.start as usize,
                     "require needs exactly one static string argument".into(),
@@ -158,11 +170,19 @@ impl<'a> Visit<'a> for Analyzer<'_> {
                     .static_property_name()
                     .is_some_and(|name| name == "require")
         }) {
-            self.analysis.unsupported.push((
-                call.span.start as usize,
-                "module.require is unavailable; use a literal require('package') or an ESM import"
-                    .into(),
-            ));
+            if call.arguments.len() != 1 {
+                self.analysis.unsupported.push((
+                    call.span.start as usize,
+                    "module.require needs exactly one static string argument".into(),
+                ));
+            } else if let Argument::StringLiteral(specifier) = &call.arguments[0] {
+                if specifier.value.ends_with(".node") {
+                    self.analysis.unsupported.push((call.span.start as usize, "native .node addons are unavailable in the browser/embedded module pipeline; use an explicitly configured Node runtime".into()));
+                }
+                self.analysis.requires.insert(specifier.value.to_string());
+            } else {
+                self.analysis.unsupported.push((call.span.start as usize, "dynamic module.require is unavailable; use a literal module.require('package') or an ESM import".into()));
+            }
         }
         if call
             .callee
@@ -269,7 +289,7 @@ pub fn commonjs_factory(
     let (file_path, _, _) = module_id.split_query_fragment();
     let file = serde_json::to_string(file_path)?;
     let dir = serde_json::to_string(file_path.rsplit_once('/').map_or("/", |(dir, _)| dir))?;
-    prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}}}\nthrow new Error('Unsupported require in ' + {file} + ': ' + specifier); }}\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
+    prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}}}\nthrow new Error('Unsupported require in ' + {file} + ': ' + specifier); }}\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
     let suffix = format!("\n}}).call(module.exports, module, module.exports, require, {file}, {dir});\nmodule.loaded = true; return module.exports;\n}} catch (error) {{ __ferrite_cache = undefined; throw error; }}\n}}\n");
     let start = if code.starts_with("#!") {
         code.find('\n').unwrap_or(code.len())
@@ -388,6 +408,10 @@ mod tests {
         function local(require, exports, module) { require(dynamic); exports.local = 1; module.exports = {}; }
         const a = require /* space */ ('./a');
         const b = require('\x2e/b');
+        const c = module.require('./c');
+        const optionalAccess = module?.require('./optional-access');
+        const optionalCall = module.require?.('./optional-call');
+        const optionalDirect = require?.('./optional-direct');
         exports.answer = a;
         module['exports']['hyphen-name'] = b;
         Object.defineProperty(exports, 'getter', { get() { return 1; } });
@@ -395,7 +419,17 @@ mod tests {
         module.exports = { hello: 1, ['literal']: 2, [dynamic]: 3 };
         "#;
         let facts = analyze_commonjs("/fixture.cjs", source).unwrap();
-        assert_eq!(facts.requires, BTreeSet::from(["./a".into(), "./b".into()]));
+        assert_eq!(
+            facts.requires,
+            BTreeSet::from([
+                "./a".into(),
+                "./b".into(),
+                "./c".into(),
+                "./optional-access".into(),
+                "./optional-call".into(),
+                "./optional-direct".into(),
+            ])
+        );
         assert_eq!(
             facts.named_exports,
             BTreeSet::from(
@@ -421,13 +455,25 @@ mod tests {
         );
     }
     #[test]
+    fn optional_static_require_reexports_are_discovered() {
+        for source in [
+            "module.exports = require?.('./dep');",
+            "module.exports = module.require?.('./dep');",
+            "module.exports = module?.require('./dep');",
+        ] {
+            let facts = analyze_commonjs("/reexport.cjs", source).unwrap();
+            assert_eq!(facts.reexports, BTreeSet::from(["./dep".into()]));
+        }
+    }
+
+    #[test]
     fn unsupported_require_is_actionable() {
         for source in [
             "module.exports = require(path);",
             "const r = require; r('x');",
             "require.resolve('x');",
             "module.exports = require('./binding.node');",
-            "module.require('x');",
+            "module.require(path);",
         ] {
             let facts = analyze_commonjs("/bad.cjs", source).unwrap();
             let error = validate_commonjs("/bad.cjs", source, &facts)
