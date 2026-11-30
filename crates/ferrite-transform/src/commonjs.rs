@@ -419,7 +419,7 @@ pub fn commonjs_factory(
     let cache_key = serde_json::to_string(&cache_id)?;
     let file = serde_json::to_string(file_path)?;
     let dir = serde_json::to_string(file_path.rsplit_once('/').map_or("/", |(dir, _)| dir))?;
-    prefix.push_str(&format!("var __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_existing = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_existing) return __ferrite_existing.exports;\nvar module = __ferrite_cache[__ferrite_cache_key] = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nrequire.resolve = function(specifier) {{ switch (specifier) {{\n{resolve_cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }};\nrequire.cache = __ferrite_cache;\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
+    prefix.push_str(&format!("var __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\ndelete __ferrite_cache[__ferrite_cache_key];\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_existing = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_existing) return __ferrite_existing.exports;\nvar module = __ferrite_cache[__ferrite_cache_key] = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nrequire.resolve = function(specifier) {{ switch (specifier) {{\n{resolve_cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }};\nrequire.cache = __ferrite_cache;\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
     let suffix = format!("\n}}).call(module.exports, module, module.exports, require, {file}, {dir});\nmodule.loaded = true; return module.exports;\n}} catch (error) {{ if (__ferrite_cache[__ferrite_cache_key] === module) delete __ferrite_cache[__ferrite_cache_key]; throw error; }}\n}}\n");
     let start = if code.starts_with("#!") {
         code.find('\n').unwrap_or(code.len())
@@ -525,6 +525,7 @@ pub fn commonjs_json_factory(
     let (file_path, _, _) = module_id.split_query_fragment();
     let cache_key = serde_json::to_string(&logical_commonjs_id(id))?;
     let file = serde_json::to_string(file_path)?;
+    let source = serde_json::to_string(&code[span.start as usize..span.end as usize])?;
     crate::apply_text_edits(
         id,
         code,
@@ -533,7 +534,7 @@ pub fn commonjs_json_factory(
             (
                 span.end as usize,
                 code.len(),
-                format!(";\nvar __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_existing = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_existing) return __ferrite_existing.exports;\nvar module = __ferrite_cache[__ferrite_cache_key] = {{ exports: JSON.parse(JSON.stringify(__ferrite_json)), id: {file}, filename: {file}, loaded: true }};\nreturn module.exports;\n}}\n"),
+                format!(";\nvar __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nvar __ferrite_json_text = {source};\nvar __ferrite_json_initial = true;\ndelete __ferrite_cache[__ferrite_cache_key];\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_existing = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_existing) return __ferrite_existing.exports;\nvar exports_value = __ferrite_json_initial ? __ferrite_json : JSON.parse(__ferrite_json_text);\n__ferrite_json_initial = false;\nvar module = __ferrite_cache[__ferrite_cache_key] = {{ exports: exports_value, id: {file}, filename: {file}, loaded: true }};\nreturn module.exports;\n}}\n"),
             ),
         ],
         sourcemap,
