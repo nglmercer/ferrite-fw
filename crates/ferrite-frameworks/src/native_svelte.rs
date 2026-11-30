@@ -780,14 +780,6 @@ impl<'a> ClientCodegen<'a> {
         index: usize,
         parent_root: bool,
     ) -> std::result::Result<String, String> {
-        if block.elseif
-            || matches!(
-                block.alternate.as_deref(),
-                Some(svelte_syntax::ast::modern::Alternate::IfBlock(_))
-            )
-        {
-            return Err("else-if chains are not yet supported by the Rust-native compiler".into());
-        }
         let variable = self.var("if");
         let access =
             if let Some((previous_index, previous)) = self.last_dynamic_siblings.get(parent) {
@@ -807,55 +799,48 @@ impl<'a> ClientCodegen<'a> {
             .push_str(&format!("\tvar {variable} = {access};\n"));
         self.last_dynamic_siblings
             .insert(parent.to_string(), (index, variable.clone()));
+        self.compile_if_contents(block, &variable, false)?;
+        Ok("<!>".to_string())
+    }
+
+    fn compile_if_contents(
+        &mut self,
+        block: &svelte_syntax::ast::modern::IfBlock,
+        variable: &str,
+        elseif: bool,
+    ) -> std::result::Result<(), String> {
         let test = rewrite_state_expression(
             expression_source(self.source, &block.test),
             self.state_vars,
             self.proxied_states,
         )?;
         self.operations.push_str("\t{\n");
-        let mut branch = |fragment: &Fragment, name: &str| -> std::result::Result<(), String> {
-            let mut nested = ClientCodegen::new(
-                self.state_vars,
-                self.proxied_states,
-                self.scope_hash,
-                self.selectors,
-                self.source,
-            );
-            let fragment_var = format!("$$fragment_{name}");
-            let branch_nodes = significant_nodes(fragment);
-            let single_exact_node = branch_nodes.len() == 1
-                && matches!(branch_nodes[0], TemplateNode::Node(Node::RegularElement(_)));
-            let html = nested.compile_fragment(fragment, &fragment_var, true, single_exact_node)?;
-            let flags = if single_exact_node { "" } else { ", 1" };
-            self.operations.push_str(&format!(
-                "\t\tvar {name} = ($$anchor) => {{\n\t\t\tvar {fragment_var} = $.from_html(`{}`{})();\n",
-                escape_template(&html),
-                flags
-            ));
-            for line in nested.operations.lines() {
-                self.operations.push('\t');
-                self.operations.push_str(line);
-                self.operations.push('\n');
-            }
-            let trailing_static = trailing_static_hydration_nodes(&branch_nodes);
-            if trailing_static > 0 {
-                self.operations.push('\t');
-                self.operations
-                    .push_str(&hydration_next_operation(trailing_static));
-            }
-            self.operations.push_str(&format!(
-                "\t\t\t$.append($$anchor, {fragment_var});\n\t\t}};\n"
-            ));
-            Ok(())
-        };
-        branch(&block.consequent, "consequent")?;
+        self.compile_branch_fragment(&block.consequent, "consequent")?;
         let has_alternate = if let Some(alternate) = block.alternate.as_deref() {
-            let svelte_syntax::ast::modern::Alternate::Fragment(fragment) = alternate else {
-                return Err(
-                    "else-if chains are not yet supported by the Rust-native compiler".into(),
-                );
-            };
-            branch(fragment, "alternate")?;
+            match alternate {
+                svelte_syntax::ast::modern::Alternate::Fragment(fragment) => {
+                    if let Some(nested_block) = nested_else_if(fragment) {
+                        let nested_anchor = self.var("if");
+                        self.operations.push_str(&format!(
+                            "\t\tvar alternate = ($$anchor) => {{\n\t\t\tvar $$fragment_alternate = $.comment();\n\t\t\tvar {nested_anchor} = $.first_child($$fragment_alternate);\n"
+                        ));
+                        self.compile_if_contents(nested_block, &nested_anchor, true)?;
+                        self.operations
+                            .push_str("\t\t\t$.append($$anchor, $$fragment_alternate);\n\t\t};\n");
+                    } else {
+                        self.compile_branch_fragment(fragment, "alternate")?;
+                    }
+                }
+                svelte_syntax::ast::modern::Alternate::IfBlock(nested_block) => {
+                    let nested_anchor = self.var("if");
+                    self.operations.push_str(&format!(
+                        "\t\tvar alternate = ($$anchor) => {{\n\t\t\tvar $$fragment_alternate = $.comment();\n\t\t\tvar {nested_anchor} = $.first_child($$fragment_alternate);\n"
+                    ));
+                    self.compile_if_contents(nested_block, &nested_anchor, true)?;
+                    self.operations
+                        .push_str("\t\t\t$.append($$anchor, $$fragment_alternate);\n\t\t};\n");
+                }
+            }
             true
         } else {
             false
@@ -867,8 +852,52 @@ impl<'a> ClientCodegen<'a> {
             self.operations
                 .push_str(" else $$render(alternate, false);");
         }
-        self.operations.push_str("\n\t\t});\n\t}\n");
-        Ok("<!>".to_string())
+        if elseif {
+            self.operations.push_str("\n\t\t}, true);\n\t}\n");
+        } else {
+            self.operations.push_str("\n\t\t});\n\t}\n");
+        }
+        Ok(())
+    }
+
+    fn compile_branch_fragment(
+        &mut self,
+        fragment: &Fragment,
+        name: &str,
+    ) -> std::result::Result<(), String> {
+        let mut nested = ClientCodegen::new(
+            self.state_vars,
+            self.proxied_states,
+            self.scope_hash,
+            self.selectors,
+            self.source,
+        );
+        let fragment_var = format!("$$fragment_{name}");
+        let branch_nodes = significant_nodes(fragment);
+        let single_exact_node = branch_nodes.len() == 1
+            && matches!(branch_nodes[0], TemplateNode::Node(Node::RegularElement(_)));
+        let html = nested.compile_fragment(fragment, &fragment_var, true, single_exact_node)?;
+        let flags = if single_exact_node { "" } else { ", 1" };
+        self.operations.push_str(&format!(
+            "\t\tvar {name} = ($$anchor) => {{\n\t\t\tvar {fragment_var} = $.from_html(`{}`{})();\n",
+            escape_template(&html),
+            flags
+        ));
+        for line in nested.operations.lines() {
+            self.operations.push('\t');
+            self.operations.push_str(line);
+            self.operations.push('\n');
+        }
+        let trailing_static = trailing_static_hydration_nodes(&branch_nodes);
+        if trailing_static > 0 {
+            self.operations.push('\t');
+            self.operations
+                .push_str(&hydration_next_operation(trailing_static));
+        }
+        self.operations.push_str(&format!(
+            "\t\t\t$.append($$anchor, {fragment_var});\n\t\t}};\n"
+        ));
+        Ok(())
     }
 
     fn compile_element(
@@ -1189,6 +1218,17 @@ fn significant_nodes(fragment: &Fragment) -> Vec<TemplateNode<'_>> {
         output.push(TemplateNode::Node(node));
     }
     output
+}
+
+fn nested_else_if<'a>(fragment: &'a Fragment) -> Option<&'a svelte_syntax::ast::modern::IfBlock> {
+    let nodes = significant_nodes(fragment);
+    if nodes.len() != 1 {
+        return None;
+    }
+    match nodes[0] {
+        TemplateNode::Node(Node::IfBlock(block)) if block.elseif => Some(block),
+        _ => None,
+    }
 }
 
 fn trailing_static_hydration_nodes(nodes: &[TemplateNode<'_>]) -> usize {
@@ -2031,22 +2071,22 @@ fn render_ssr_if(
     selectors: &[String],
     source: &str,
 ) -> std::result::Result<String, String> {
-    if block.elseif
-        || matches!(
-            block.alternate.as_deref(),
-            Some(svelte_syntax::ast::modern::Alternate::IfBlock(_))
-        )
-    {
-        return Err("else-if chains are not yet supported by the Rust-native compiler".into());
-    }
     let test = expression_source(source, &block.test);
     let consequent =
         render_ssr_fragment(&block.consequent, state_vars, scope_hash, selectors, source)?;
     let alternate = if let Some(alternate) = block.alternate.as_deref() {
-        let svelte_syntax::ast::modern::Alternate::Fragment(fragment) = alternate else {
-            return Err("else-if chains are not yet supported by the Rust-native compiler".into());
-        };
-        render_ssr_fragment(fragment, state_vars, scope_hash, selectors, source)?
+        match alternate {
+            svelte_syntax::ast::modern::Alternate::Fragment(fragment) => {
+                if let Some(nested) = nested_else_if(fragment) {
+                    render_ssr_if(nested, state_vars, scope_hash, selectors, source)?
+                } else {
+                    render_ssr_fragment(fragment, state_vars, scope_hash, selectors, source)?
+                }
+            }
+            svelte_syntax::ast::modern::Alternate::IfBlock(nested) => {
+                render_ssr_if(nested, state_vars, scope_hash, selectors, source)?
+            }
+        }
     } else {
         String::new()
     };
@@ -3438,5 +3478,33 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
         .unwrap();
         assert!(server.code.contains("<!--[-->"), "{}", server.code);
         assert!(server.code.contains("<!--[!-->"), "{}", server.code);
+    }
+
+    #[test]
+    fn else_if_blocks_compile_nested_client_and_ssr_branches() {
+        let source = "<script>let count = $state(0);</script>{#if count > 0}<p>positive</p>{:else if count === 0}<p>zero {count}</p>{:else}<p>negative</p>{/if}";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(client.code.contains("$.comment()"), "{}", client.code);
+        assert!(client.code.contains("}, true);"), "{}", client.code);
+        assert!(
+            client.code.contains("zero ${($.get(count)) ?? ''}"),
+            "{}",
+            client.code
+        );
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(server.code.contains("count === 0"), "{}", server.code);
+        assert!(
+            server.code.matches("<!--[-->").count() >= 2,
+            "{}",
+            server.code
+        );
     }
 }
