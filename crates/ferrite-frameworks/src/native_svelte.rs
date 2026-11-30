@@ -275,7 +275,21 @@ fn prepare_module_script(
     }
     impl<'a> oxc_ast_visit::Visit<'a> for ModuleRuneCollector {
         fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-            if let oxc_ast::ast::Expression::Identifier(identifier) = &call.callee {
+            let callee = call.callee.get_inner_expression();
+            let identifier = match callee {
+                oxc_ast::ast::Expression::Identifier(identifier) => Some(identifier),
+                oxc_ast::ast::Expression::StaticMemberExpression(member) => {
+                    if let oxc_ast::ast::Expression::Identifier(identifier) =
+                        member.object.get_inner_expression()
+                    {
+                        Some(identifier)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(identifier) = identifier {
                 if matches!(
                     identifier.name.as_str(),
                     "$state"
@@ -3209,5 +3223,18 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             "{}",
             result.err().map(|e| e.to_string()).unwrap_or_default()
         );
+    }
+    #[test]
+    fn module_script_indirect_runes_fail_loudly() {
+        for rune in ["$state.raw(1)", "($state)(1)"] {
+            let source = format!("<script module>const x = {rune};</script><p>x</p>");
+            let error = compile_svelte_core(
+                Path::new("/project"),
+                request(CompileTarget::Client, &source),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("module scripts"), "{error}");
+        }
     }
 }
