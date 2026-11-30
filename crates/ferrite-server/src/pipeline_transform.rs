@@ -458,6 +458,29 @@ impl DevServer {
             .await
     }
 
+    fn missing_require_candidates(
+        &self,
+        importer: &ferrite_core::ModuleId,
+        specifier: &str,
+    ) -> Vec<String> {
+        if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+            return Vec::new();
+        }
+        let Ok(file) = self.id_to_file(importer) else {
+            return Vec::new();
+        };
+        let Some(parent) = file.parent() else {
+            return Vec::new();
+        };
+        ferrite_resolver::file_probe_candidates(
+            &parent.join(specifier),
+            &self.inner.config.resolve.extensions,
+        )
+        .into_iter()
+        .map(|path| ferrite_core::normalize_path(&path))
+        .collect()
+    }
+
     /// Convert CJS to an ESM wrapper (§18).
     pub(crate) async fn convert_cjs(
         &self,
@@ -506,6 +529,7 @@ impl DevServer {
             });
         }
         let mut targets = BTreeMap::new();
+        let mut dependencies = module.dependencies.clone();
         let mut metadata = crate::types::CommonJsMetadata {
             names: analysis.named_exports,
             reexports: Vec::new(),
@@ -529,7 +553,10 @@ impl DevServer {
                 Ok(resolved) => resolved,
                 // A require lexically protected by catch must fail when invoked,
                 // not while compiling the module; omitting its case preserves that.
-                Err(_) if caught => continue,
+                Err(_) if caught => {
+                    dependencies.extend(self.missing_require_candidates(&module.id, specifier));
+                    continue;
+                }
                 Err(error) => {
                     return Err(ferrite_core::FerriteError::Resolve(format!(
                         "cannot resolve require({specifier:?}) from {}: {error}",
@@ -564,7 +591,6 @@ impl DevServer {
             }
         }
         let mut resolutions = BTreeMap::new();
-        let mut dependencies = module.dependencies.clone();
         for specifier in analysis
             .resolve_requires
             .iter()
@@ -594,7 +620,9 @@ impl DevServer {
                     }
                     resolutions.insert(specifier.clone(), target);
                 }
-                Err(_) if caught => {}
+                Err(_) if caught => {
+                    dependencies.extend(self.missing_require_candidates(&module.id, specifier));
+                }
                 Err(error) => {
                     return Err(ferrite_core::FerriteError::Resolve(format!(
                         "cannot resolve require.resolve({specifier:?}) from {}: {error}",

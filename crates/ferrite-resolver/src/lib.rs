@@ -17,6 +17,7 @@ mod types;
 mod util;
 
 pub use exports::resolve_exports;
+pub use node::file_probe_candidates;
 pub use resolver::Resolver;
 pub use types::{PackageJson, ResolveKind, ResolveRequest, ResolvedId, SideEffects};
 

@@ -22,7 +22,7 @@ pub(crate) fn probe_file(file: &Path, extensions: &[String]) -> Option<PathBuf> 
 }
 
 /// Ordered paths used by local file resolution, including not-yet-created paths.
-pub(crate) fn file_probe_candidates(file: &Path, extensions: &[String]) -> Vec<PathBuf> {
+pub fn file_probe_candidates(file: &Path, extensions: &[String]) -> Vec<PathBuf> {
     let mut candidates = vec![file.to_path_buf()];
     candidates.extend(
         extensions
