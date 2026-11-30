@@ -4,7 +4,7 @@
 //! are separate from ESM facades so importing a dependency does not execute its
 //! CommonJS body before the corresponding require call.
 
-use ferrite_core::{FerriteError, Result};
+use ferrite_core::{FerriteError, ModuleId, Result};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{walk, Visit};
@@ -242,8 +242,7 @@ pub fn validate_commonjs(id: &str, code: &str, analysis: &CommonJsAnalysis) -> R
 }
 
 pub fn commonjs_factory_id(id: &str) -> String {
-    let separator = if id.contains('?') { '&' } else { '?' };
-    format!("{id}{separator}{CJS_FACTORY_QUERY}")
+    ModuleId::new(id).with_query_flag(CJS_FACTORY_QUERY).0
 }
 
 /// Wrap the original body without touching comments, strings or scoped calls.
@@ -266,14 +265,10 @@ pub fn commonjs_factory(
             "case {specifier}: return __ferrite_dep{index}.{CJS_REQUIRE_EXPORT}();\n"
         ));
     }
-    let file = serde_json::to_string(id.split('?').next().unwrap_or(id))?;
-    let dir = serde_json::to_string(
-        id.split('?')
-            .next()
-            .unwrap_or(id)
-            .rsplit_once('/')
-            .map_or("/", |(dir, _)| dir),
-    )?;
+    let module_id = ModuleId::new(id);
+    let (file_path, _, _) = module_id.split_query_fragment();
+    let file = serde_json::to_string(file_path)?;
+    let dir = serde_json::to_string(file_path.rsplit_once('/').map_or("/", |(dir, _)| dir))?;
     prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}}}\nthrow new Error('Unsupported require in ' + {file} + ': ' + specifier); }}\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
     let suffix = format!("\n}}).call(module.exports, module, module.exports, require, {file}, {dir});\nmodule.loaded = true; return module.exports;\n}} catch (error) {{ __ferrite_cache = undefined; throw error; }}\n}}\n");
     let start = if code.starts_with("#!") {
@@ -282,7 +277,7 @@ pub fn commonjs_factory(
         0
     };
     crate::apply_text_edits(
-        id.split('?').next().unwrap_or(id),
+        file_path,
         code,
         &[(0, start, prefix), (code.len(), code.len(), suffix)],
         sourcemap,
@@ -445,6 +440,18 @@ mod tests {
             assert!(error.contains("/bad.cjs"));
         }
     }
+    #[test]
+    fn factory_ids_keep_query_before_fragment() {
+        assert_eq!(
+            commonjs_factory_id("/a.cjs#fragment"),
+            "/a.cjs?ferrite-cjs-factory#fragment"
+        );
+        assert_eq!(
+            commonjs_factory_id("/a.cjs?raw#fragment"),
+            "/a.cjs?raw&ferrite-cjs-factory#fragment"
+        );
+    }
+
     #[test]
     fn reexports_and_factory_maps_are_preserved() {
         let source =
