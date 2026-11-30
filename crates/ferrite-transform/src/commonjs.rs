@@ -24,6 +24,10 @@ pub struct CommonJsAnalysis {
     /// Resolution failures for these are emitted as runtime require errors so
     /// user catch blocks can provide the same fallback behavior as Node.
     pub caught_requires: BTreeSet<String>,
+    /// Literal `require.resolve` specifiers. These are resolved without
+    /// executing or bundling the target as a dependency.
+    pub resolve_requires: BTreeSet<String>,
+    pub caught_resolve_requires: BTreeSet<String>,
     pub named_exports: BTreeSet<String>,
     pub reexports: BTreeSet<String>,
     /// Unsupported global require references, with source byte locations.
@@ -63,6 +67,9 @@ pub fn analyze_commonjs(id: &str, code: &str) -> Result<CommonJsAnalysis> {
     }
     for specifier in visitor.analysis.requires.clone() {
         visitor.analysis.caught_requires.remove(&specifier);
+    }
+    for specifier in visitor.analysis.resolve_requires.clone() {
+        visitor.analysis.caught_resolve_requires.remove(&specifier);
     }
     visitor.analysis.named_exports.remove("default");
     visitor.analysis.named_exports.remove(CJS_REQUIRE_EXPORT);
@@ -106,6 +113,37 @@ impl Analyzer<'_> {
         } else {
             self.analysis.requires.insert(specifier.into());
         }
+    }
+
+    fn record_resolve_require(&mut self, specifier: &str) {
+        if self.protected_try_depth > 0 {
+            self.analysis
+                .caught_resolve_requires
+                .insert(specifier.into());
+        } else {
+            self.analysis.resolve_requires.insert(specifier.into());
+        }
+    }
+
+    fn require_resolve_callee(&self, expr: &Expression<'_>) -> bool {
+        let Some(member) = expr.get_member_expr() else {
+            return false;
+        };
+        if !member
+            .static_property_name()
+            .is_some_and(|name| name == "resolve")
+        {
+            return false;
+        }
+        if self.global(member.object(), "require") {
+            return true;
+        }
+        member.object().get_member_expr().is_some_and(|inner| {
+            self.global(inner.object(), "module")
+                && inner
+                    .static_property_name()
+                    .is_some_and(|name| name == "require")
+        })
     }
 
     fn require_specifier(&self, expr: &Expression<'_>) -> Option<String> {
@@ -179,6 +217,25 @@ impl<'a> Visit<'a> for Analyzer<'_> {
                 self.record_require(&specifier.value);
             } else {
                 self.analysis.unsupported.push((call.span.start as usize, "dynamic require is unavailable; use a literal require('package') or an ESM import".into()));
+            }
+        }
+        if self.require_resolve_callee(&call.callee) {
+            if let Some(member) = call.callee.get_member_expr() {
+                if let Expression::Identifier(identifier) = member.object().without_parentheses() {
+                    if identifier.name == "require" {
+                        self.allowed_require.insert(identifier.span.start as usize);
+                    }
+                }
+            }
+            if call.arguments.len() != 1 {
+                self.analysis.unsupported.push((
+                    call.span.start as usize,
+                    "require.resolve needs exactly one static string argument".into(),
+                ));
+            } else if let Argument::StringLiteral(specifier) = &call.arguments[0] {
+                self.record_resolve_require(&specifier.value);
+            } else {
+                self.analysis.unsupported.push((call.span.start as usize, "dynamic require.resolve is unavailable; use a literal require.resolve('package')".into()));
             }
         }
         if call.callee.get_member_expr().is_some_and(|member| {
@@ -304,10 +361,12 @@ pub fn commonjs_factory(
     id: &str,
     code: &str,
     dependencies: &BTreeMap<String, String>,
+    resolutions: &BTreeMap<String, String>,
     sourcemap: bool,
 ) -> Result<(String, Option<String>)> {
     let mut prefix = String::new();
     let mut cases = String::new();
+    let mut resolve_cases = String::new();
     for (index, (specifier, target)) in dependencies.iter().enumerate() {
         let specifier = serde_json::to_string(specifier)?;
         let target = serde_json::to_string(target)?;
@@ -318,11 +377,16 @@ pub fn commonjs_factory(
             "case {specifier}: return __ferrite_dep{index}.{CJS_REQUIRE_EXPORT}();\n"
         ));
     }
+    for (specifier, target) in resolutions {
+        let specifier = serde_json::to_string(specifier)?;
+        let target = serde_json::to_string(target)?;
+        resolve_cases.push_str(&format!("case {specifier}: return {target};\n"));
+    }
     let module_id = ModuleId::new(id);
     let (file_path, _, _) = module_id.split_query_fragment();
     let file = serde_json::to_string(file_path)?;
     let dir = serde_json::to_string(file_path.rsplit_once('/').map_or("/", |(dir, _)| dir))?;
-    prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
+    prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nrequire.resolve = function(specifier) {{ switch (specifier) {{\n{resolve_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }};\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
     let suffix = format!("\n}}).call(module.exports, module, module.exports, require, {file}, {dir});\nmodule.loaded = true; return module.exports;\n}} catch (error) {{ __ferrite_cache = undefined; throw error; }}\n}}\n");
     let start = if code.starts_with("#!") {
         code.find('\n').unwrap_or(code.len())
@@ -375,9 +439,10 @@ pub fn commonjs_inline(
     code: &str,
     names: &BTreeSet<String>,
     dependencies: &BTreeMap<String, String>,
+    resolutions: &BTreeMap<String, String>,
     sourcemap: bool,
 ) -> Result<(String, Option<String>)> {
-    let (factory, input_map) = commonjs_factory(id, code, dependencies, sourcemap)?;
+    let (factory, input_map) = commonjs_factory(id, code, dependencies, resolutions, sourcemap)?;
     let (output, outer_map) = crate::apply_text_edits(
         id,
         &factory,
@@ -446,6 +511,8 @@ mod tests {
         const optionalCall = module.require?.('./optional-call');
         const optionalDirect = require?.('./optional-direct');
         try { require('./optional'); } catch {}
+        const resolved = require.resolve('./resolved');
+        try { require.resolve('./optional-resolution'); } catch {}
         exports.answer = a;
         module['exports']['hyphen-name'] = b;
         Object.defineProperty(exports, 'getter', { get() { return 1; } });
@@ -465,6 +532,14 @@ mod tests {
             ])
         );
         assert_eq!(facts.caught_requires, BTreeSet::from(["./optional".into()]));
+        assert_eq!(
+            facts.resolve_requires,
+            BTreeSet::from(["./resolved".into()])
+        );
+        assert_eq!(
+            facts.caught_resolve_requires,
+            BTreeSet::from(["./optional-resolution".into()])
+        );
         assert_eq!(
             facts.named_exports,
             BTreeSet::from(
@@ -520,7 +595,6 @@ mod tests {
         for source in [
             "module.exports = require(path);",
             "const r = require; r('x');",
-            "require.resolve('x');",
             "module.exports = require('./binding.node');",
             "module.require(path);",
         ] {
@@ -557,6 +631,7 @@ mod tests {
             "/a.cjs?ferrite-cjs-factory",
             source,
             &BTreeMap::from([("./base".into(), "/base.cjs?ferrite-cjs-factory".into())]),
+            &BTreeMap::new(),
             true,
         )
         .unwrap();
