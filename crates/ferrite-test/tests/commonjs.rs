@@ -83,6 +83,28 @@ async fn maps_exports_cache_and_library_parity() {
         .unwrap();
     assert!(factory.map.is_some());
     assert_eq!(factory.commonjs.unwrap().names.len(), 5);
+    let optional_factory_id = "/optional.cjs?ferrite-cjs-factory";
+    let before_optional = server
+        .pipeline_module(&ModuleId::new(optional_factory_id), None, "client")
+        .await
+        .unwrap();
+    assert!(before_optional
+        .dependencies
+        .iter()
+        .any(|path| path.ends_with("missing-optional.cjs")));
+    std::fs::write(
+        project.root.join("missing-optional.cjs"),
+        "exports.value = 'created';",
+    )
+    .unwrap();
+    let after_optional = server
+        .pipeline_module(&ModuleId::new(optional_factory_id), None, "client")
+        .await
+        .unwrap();
+    assert_ne!(before_optional.code, after_optional.code);
+    assert!(after_optional
+        .code
+        .contains("case \"./missing-optional.cjs\":"));
     let library = Ferrite::new(config, vec![]).unwrap();
     let result = library
         .transform_request(ModuleRequest {
