@@ -1820,6 +1820,10 @@ async fn generated_svelte_native_dev_browser(kind: ferrite_e2e::BrowserKind) {
 function readCount() { return count * 2 }
 </script>",
         );
+        *component = component.replace(
+            "</button>",
+            "</button>{#if count > 0}<p id=\"if-result\">visible {count}</p>{:else}<p id=\"if-result\">hidden</p>{/if}",
+        );
         assert!(component.contains("onclick={increment}"), "{component}");
         let inputs: Vec<_> = generated
             .iter()
@@ -1890,15 +1894,34 @@ function readCount() { return count * 2 }
                     page.console_messages()
                 )
             });
-        assert!(page
+        let same_button = page
             .evaluate::<bool>("globalThis.__ssrButton === document.querySelector('#counter')")
             .await
-            .unwrap());
+            .unwrap();
+        if !same_button {
+            let html = page
+                .evaluate::<String>(
+                    "document.querySelector('#app')?.innerHTML || document.body.innerHTML",
+                )
+                .await
+                .unwrap();
+            panic!(
+                "SSR button was not preserved: {html}; {:?}; {:?}",
+                page.page_errors(),
+                page.console_messages()
+            );
+        }
         assert_eq!(
             page.evaluate::<String>("getComputedStyle(document.querySelector('#counter')).color")
                 .await
                 .unwrap(),
             "rgb(128, 0, 0)"
+        );
+        assert_eq!(
+            page.evaluate::<String>("document.querySelector('#if-result').textContent")
+                .await
+                .unwrap(),
+            "hidden"
         );
         page.locator("#counter").click().await.unwrap();
         page.wait_for_function(
@@ -1920,6 +1943,12 @@ function readCount() { return count * 2 }
             .await
             .unwrap(),
             "1"
+        );
+        assert_eq!(
+            page.evaluate::<String>("document.querySelector('#if-result').textContent")
+                .await
+                .unwrap(),
+            "visible 1"
         );
         let original = generated["src/App.svelte"].clone();
         let changed = original.replace("Hello Ferrite + Svelte", "Hello updated Svelte");

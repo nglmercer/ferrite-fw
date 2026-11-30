@@ -195,7 +195,7 @@ fn compile_svelte_core(root: &Path, request: CompileRequest) -> Result<CompileRe
             &request.source,
         );
         let template = client
-            .compile_fragment(&root_ast.fragment, "$$fragment", true)
+            .compile_fragment(&root_ast.fragment, "$$fragment", true, false)
             .map_err(error)?;
         if template.trim().is_empty() {
             return Err(error("component template is empty".into()));
@@ -726,6 +726,7 @@ impl<'a> ClientCodegen<'a> {
         fragment: &Fragment,
         parent: &str,
         root: bool,
+        parent_is_exact_node: bool,
     ) -> std::result::Result<String, String> {
         let nodes = significant_nodes(fragment);
         let mut html = String::new();
@@ -744,7 +745,16 @@ impl<'a> ClientCodegen<'a> {
                     );
                 }
                 TemplateNode::Node(Node::RegularElement(element)) => {
-                    html.push_str(&self.compile_element(element, parent, index, root)?);
+                    html.push_str(&self.compile_element(
+                        element,
+                        parent,
+                        index,
+                        root,
+                        parent_is_exact_node,
+                    )?);
+                }
+                TemplateNode::Node(Node::IfBlock(block)) => {
+                    html.push_str(&self.compile_if(block, parent, index, root)?);
                 }
                 TemplateNode::Node(node) => {
                     return Err(format!(
@@ -756,31 +766,126 @@ impl<'a> ClientCodegen<'a> {
         }
         Ok(html)
     }
+    fn compile_if(
+        &mut self,
+        block: &svelte_syntax::ast::modern::IfBlock,
+        parent: &str,
+        index: usize,
+        parent_root: bool,
+    ) -> std::result::Result<String, String> {
+        if block.elseif
+            || matches!(
+                block.alternate.as_deref(),
+                Some(svelte_syntax::ast::modern::Alternate::IfBlock(_))
+            )
+        {
+            return Err("else-if chains are not yet supported by the Rust-native compiler".into());
+        }
+        let variable = self.var("if");
+        let access =
+            if let Some((previous_index, previous)) = self.last_dynamic_siblings.get(parent) {
+                if index <= *previous_index {
+                    return Err("internal error: if block was compiled out of order".to_string());
+                }
+                let count = index - *previous_index;
+                if count == 1 {
+                    format!("$.sibling({previous})")
+                } else {
+                    format!("$.sibling({previous}, {count})")
+                }
+            } else {
+                access(parent, index, parent_root)
+            };
+        self.operations
+            .push_str(&format!("\tvar {variable} = {access};\n"));
+        self.last_dynamic_siblings
+            .insert(parent.to_string(), (index, variable.clone()));
+        let test = rewrite_state_expression(
+            expression_source(self.source, &block.test),
+            self.state_vars,
+            self.proxied_states,
+        )?;
+        self.operations.push_str("\t{\n");
+        let mut branch = |fragment: &Fragment, name: &str| -> std::result::Result<(), String> {
+            let mut nested = ClientCodegen::new(
+                self.state_vars,
+                self.proxied_states,
+                self.scope_hash,
+                self.selectors,
+                self.source,
+            );
+            let fragment_var = format!("$$fragment_{name}");
+            let branch_nodes = significant_nodes(fragment);
+            let single_exact_node = branch_nodes.len() == 1
+                && matches!(branch_nodes[0], TemplateNode::Node(Node::RegularElement(_)));
+            let html = nested.compile_fragment(fragment, &fragment_var, true, single_exact_node)?;
+            let flags = if single_exact_node { "" } else { ", 1" };
+            self.operations.push_str(&format!(
+                "\t\tvar {name} = ($$anchor) => {{\n\t\t\tvar {fragment_var} = $.from_html(`{}`{})();\n",
+                escape_template(&html),
+                flags
+            ));
+            for line in nested.operations.lines() {
+                self.operations.push('\t');
+                self.operations.push_str(line);
+                self.operations.push('\n');
+            }
+            self.operations.push_str(&format!(
+                "\t\t\t$.append($$anchor, {fragment_var});\n\t\t}};\n"
+            ));
+            Ok(())
+        };
+        branch(&block.consequent, "consequent")?;
+        let has_alternate = if let Some(alternate) = block.alternate.as_deref() {
+            let svelte_syntax::ast::modern::Alternate::Fragment(fragment) = alternate else {
+                return Err(
+                    "else-if chains are not yet supported by the Rust-native compiler".into(),
+                );
+            };
+            branch(fragment, "alternate")?;
+            true
+        } else {
+            false
+        };
+        self.operations.push_str(&format!(
+            "\t\t$.if({variable}, ($$render) => {{\n\t\t\tif ({test}) $$render(consequent);"
+        ));
+        if has_alternate {
+            self.operations
+                .push_str(" else $$render(alternate, false);");
+        }
+        self.operations.push_str("\n\t\t});\n\t}\n");
+        Ok("<!>".to_string())
+    }
+
     fn compile_element(
         &mut self,
         element: &RegularElement,
         parent: &str,
         index: usize,
         parent_root: bool,
+        parent_is_exact_node: bool,
     ) -> std::result::Result<String, String> {
         let dynamic = element_needs_dynamic(element);
         let variable = dynamic.then(|| {
             let variable = self.var("el");
-            let access =
-                if let Some((previous_index, previous)) = self.last_dynamic_siblings.get(parent) {
-                    if index <= *previous_index {
-                        return "internal error: dynamic siblings were compiled out of order"
-                            .to_string();
-                    }
-                    let count = index - *previous_index;
-                    if count == 1 {
-                        format!("$.sibling({previous})")
-                    } else {
-                        format!("$.sibling({previous}, {count})")
-                    }
+            let access = if parent_is_exact_node && index == 0 {
+                parent.to_string()
+            } else if let Some((previous_index, previous)) = self.last_dynamic_siblings.get(parent)
+            {
+                if index <= *previous_index {
+                    return "internal error: dynamic siblings were compiled out of order"
+                        .to_string();
+                }
+                let count = index - *previous_index;
+                if count == 1 {
+                    format!("$.sibling({previous})")
                 } else {
-                    access(parent, index, parent_root)
-                };
+                    format!("$.sibling({previous}, {count})")
+                }
+            } else {
+                access(parent, index, parent_root)
+            };
             self.operations
                 .push_str(&format!("\tvar {variable} = {access};\n"));
             self.last_dynamic_siblings
@@ -921,7 +1026,7 @@ impl<'a> ClientCodegen<'a> {
                 }
             }
             let parent_var = variable.clone().unwrap_or_else(|| parent.to_string());
-            let nested = self.compile_fragment(&element.fragment, &parent_var, false)?;
+            let nested = self.compile_fragment(&element.fragment, &parent_var, false, false)?;
             html.push_str(&nested);
             if let Some(variable) = &variable {
                 if element_needs_dynamic_children(element) {
@@ -1861,6 +1966,9 @@ fn render_ssr_fragment(
             TemplateNode::Node(Node::RegularElement(element)) => output.push_str(
                 &render_ssr_element(element, state_vars, scope_hash, selectors, source)?,
             ),
+            TemplateNode::Node(Node::IfBlock(block)) => output.push_str(&render_ssr_if(
+                block, state_vars, scope_hash, selectors, source,
+            )?),
             TemplateNode::Node(node) => {
                 return Err(format!(
                     "Svelte template construct `{}` is not yet supported",
@@ -1870,6 +1978,37 @@ fn render_ssr_fragment(
         }
     }
     Ok(output)
+}
+
+fn render_ssr_if(
+    block: &svelte_syntax::ast::modern::IfBlock,
+    state_vars: &BTreeSet<String>,
+    scope_hash: &str,
+    selectors: &[String],
+    source: &str,
+) -> std::result::Result<String, String> {
+    if block.elseif
+        || matches!(
+            block.alternate.as_deref(),
+            Some(svelte_syntax::ast::modern::Alternate::IfBlock(_))
+        )
+    {
+        return Err("else-if chains are not yet supported by the Rust-native compiler".into());
+    }
+    let test = expression_source(source, &block.test);
+    let consequent =
+        render_ssr_fragment(&block.consequent, state_vars, scope_hash, selectors, source)?;
+    let alternate = if let Some(alternate) = block.alternate.as_deref() {
+        let svelte_syntax::ast::modern::Alternate::Fragment(fragment) = alternate else {
+            return Err("else-if chains are not yet supported by the Rust-native compiler".into());
+        };
+        render_ssr_fragment(fragment, state_vars, scope_hash, selectors, source)?
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "${{({test}) ? `<!--[-->{consequent}` : `<!--[!-->{alternate}`}}<!--]-->"
+    ))
 }
 
 fn render_ssr_element(
@@ -3236,5 +3375,24 @@ let pattern = $state(/[(]/);</script><p>{pattern.source}</p>";
             .to_string();
             assert!(error.contains("module scripts"), "{error}");
         }
+    }
+    #[test]
+    fn if_blocks_compile_client_and_ssr() {
+        let source = "<script>let show = $state(true); function toggle() { show = !show }</script><button onclick={toggle}>t</button>{#if show}<p>yes</p>{:else}<p>no</p>{/if}";
+        let client = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Client, source),
+        )
+        .unwrap();
+        assert!(client.code.contains("$.if("), "{}", client.code);
+        assert!(client.code.contains("var consequent"), "{}", client.code);
+        assert!(client.code.contains("var alternate"), "{}", client.code);
+        let server = compile_svelte_core(
+            Path::new("/project"),
+            request(CompileTarget::Server, source),
+        )
+        .unwrap();
+        assert!(server.code.contains("<!--[-->"), "{}", server.code);
+        assert!(server.code.contains("<!--[!-->"), "{}", server.code);
     }
 }
