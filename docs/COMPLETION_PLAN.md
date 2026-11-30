@@ -151,7 +151,7 @@ identify inputs, not a signed SDK source snapshot or final binary.
 ## 9. Performance and E2E scope
 
 - [x] Record first/warm CLI startup, transform latency, HMR server broadcast/invalidation latency, build time, streaming SSR concurrency and RSS in `scripts/performance.py`.
-- [ ] Measure true cold-cache startup and browser-application HMR latency; the current harness measures first/warm process startup and server broadcast/invalidation latency.
+- [x] Measure process-cold dev startup and browser-application HMR latency in Chromium, in addition to server broadcast/invalidation latency.
 - [x] Set release-binary smoke budgets and attach the deterministic fixture plus hardware metadata in each performance report.
 - [ ] Preserve the completed 51-task E2E scope and its engine-specific exclusions.
 - [ ] Track wider Playwright members separately; completion of the 51 tasks is not full parity.
@@ -173,7 +173,7 @@ FERRITE_CHROMIUM_PATH=/path/to/chrome FERRITE_FIREFOX_PATH=/path/to/firefox \
 # Generated binary HTTP execution without a compiler sidecar.
 python3 scripts/acceptance.py --profile standalone
 
-# Release-binary performance smoke budgets; no browser or Node prerequisite.
+# Release-binary performance smoke budgets; Chromium required for browser HMR latency, no Node prerequisite.
 python3 scripts/acceptance.py --profile performance
 ```
 

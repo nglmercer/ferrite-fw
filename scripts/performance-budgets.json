@@ -49,6 +49,12 @@
     },
     "transform.warm_median_ms": {
       "maximum": 250
+    },
+    "dev.startup_cold_ms": {
+      "maximum": 2000
+    },
+    "dev.hmr_browser_update_ms": {
+      "maximum": 2000
     }
   }
 }

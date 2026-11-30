@@ -79,8 +79,8 @@ python3 scripts/acceptance.py --profile performance
 The performance profile builds the release CLI and runs
 `scripts/performance.py` against `scripts/performance-budgets.json`. The
 deterministic fixture records first/warm CLI startup, transform latency, build
-time, dev startup, HMR server broadcast and invalidation latency, streaming SSR
-throughput/latency under concurrency, and maximum observed RSS. Reports include CPU, OS,
-Python and CLI metadata; they are regression smoke evidence for the measured
-host, not cross-platform certification or a browser-application HMR latency
-claim.
+time, process-cold dev startup, HMR server broadcast/invalidation latency,
+browser-application HMR latency in Chromium, streaming SSR throughput/latency
+under concurrency, and maximum observed RSS. Reports include CPU, OS, Python and
+CLI metadata; they are regression smoke evidence for the measured host, not
+cross-platform certification.

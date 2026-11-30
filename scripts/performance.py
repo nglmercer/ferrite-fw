@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -206,12 +207,22 @@ class ServerProcess:
 
 
 class HmrWebSocket:
-    def __init__(self, port):
-        self.socket = socket.create_connection(("127.0.0.1", port), timeout=5)
+    def __init__(self, port=None, url=None):
+        if url:
+            parsed = urllib.parse.urlsplit(url)
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port or 80
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+        else:
+            host = "127.0.0.1"
+            path = "/@ferrite/hmr"
+        self.socket = socket.create_connection((host, port), timeout=5)
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
         request = (
-            "GET /@ferrite/hmr HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{port}\r\n"
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
@@ -240,6 +251,19 @@ class HmrWebSocket:
                 raise RuntimeError("HMR WebSocket closed")
             data += chunk
         return data
+
+    def send_text(self, payload):
+        data = payload.encode("utf-8")
+        mask = secrets.token_bytes(4)
+        length = len(data)
+        if length < 126:
+            header = bytes((0x81, 0x80 | length))
+        elif length < 65536:
+            header = bytes((0x81, 0x80 | 126)) + length.to_bytes(2, "big")
+        else:
+            header = bytes((0x81, 0x80 | 127)) + length.to_bytes(8, "big")
+        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
+        self.socket.sendall(header + mask + masked)
 
     def send_pong(self, payload):
         if len(payload) > 125:
@@ -285,11 +309,117 @@ class HmrWebSocket:
             pass
 
 
+def chromium_binary():
+    configured = os.environ.get("FERRITE_PERF_BROWSER") or os.environ.get("CHROME_PATH")
+    if configured and Path(configured).is_file():
+        return configured
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
+        binary = shutil.which(name)
+        if binary:
+            return binary
+    candidates = [
+        Path.home() / ".local/bin/google-chrome",
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/bin/chromium"),
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+class CdpConnection:
+    def __init__(self, websocket_url):
+        self.websocket = HmrWebSocket(url=websocket_url)
+        self.next_id = 0
+
+    def call(self, method, params=None, timeout=5):
+        self.next_id += 1
+        command_id = self.next_id
+        self.websocket.send_text(json.dumps({"id": command_id, "method": method, "params": params or {}}))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            message = json.loads(self.websocket.read_message(timeout=max(deadline - time.monotonic(), 0.1)))
+            if message.get("id") != command_id:
+                continue
+            if "error" in message:
+                raise RuntimeError(f"CDP {method} failed: {message['error']}")
+            return message.get("result", {})
+        raise RuntimeError(f"CDP {method} timed out")
+
+    def evaluate(self, expression):
+        result = self.call(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True, "awaitPromise": True},
+        )
+        if "exceptionDetails" in result:
+            raise RuntimeError(f"CDP evaluation failed: {result['exceptionDetails']}")
+        return result.get("result", {}).get("value")
+
+    def close(self):
+        self.websocket.close()
+
+
+def start_chromium_cdp(url, temporary):
+    binary = chromium_binary()
+    if not binary:
+        raise RuntimeError("Chromium/Chrome is required for browser HMR latency measurement")
+    port = free_port()
+    profile = temporary / "chrome-profile"
+    command = [
+        binary,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        "--no-default-browser-check",
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile}",
+        url,
+    ]
+    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 10
+    target = None
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("Chromium exited before exposing CDP")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=0.3) as response:
+                targets = json.loads(response.read().decode("utf-8"))
+            target = next((item for item in targets if item.get("type") == "page"), None)
+            if target and target.get("webSocketDebuggerUrl"):
+                break
+        except (OSError, urllib.error.URLError, json.JSONDecodeError):
+            pass
+        time.sleep(0.05)
+    if not target:
+        process.kill()
+        process.wait(timeout=5)
+        raise RuntimeError("Chromium did not expose a page CDP target")
+    return process, CdpConnection(target["webSocketDebuggerUrl"])
+
+
+def wait_for_cdp_text(cdp, expected, timeout_ms):
+    deadline = monotonic_ms() + timeout_ms
+    expression = "document.getElementById('perf-root') && document.getElementById('perf-root').textContent"
+    while monotonic_ms() < deadline:
+        try:
+            value = cdp.evaluate(expression)
+        except RuntimeError:
+            value = None
+        if value == expected:
+            return round_ms(monotonic_ms() - (deadline - timeout_ms))
+        time.sleep(0.02)
+    raise RuntimeError(f"browser did not apply marker {expected}")
+
+
 def write_fixture(root, modules):
     src = root / "src"
     src.mkdir(parents=True)
     (root / "index.html").write_text(
-        "<html><body><!--ssr-outlet--><script type=\"module\" src=\"/src/main.ts\"></script></body></html>\n"
+        "<html><body><!--ssr-outlet--><div id=\"perf-root\">loading</div><script type=\"module\" src=\"/src/main.ts\"></script></body></html>\n"
     )
     (root / "ferrite.toml").write_text(
         '[ssr]\nentry="src/entry-server.ts"\nstreaming=true\n[runtime]\nbackend="rquickjs"\n'
@@ -308,6 +438,8 @@ def write_fixture(root, modules):
         "import './style.css';\n"
         "import { value0 } from './mod00.ts';\n"
         "export const marker: string = 'PERF_MARKER_INITIAL';\n"
+        "const root = document.getElementById('perf-root');\n"
+        "if (root) root.textContent = marker;\n"
         "console.log(marker, value0);\n"
     )
     (src / "entry-server.ts").write_text(
@@ -461,14 +593,6 @@ def measure(args):
         metric(metrics, "transform.warm_median_ms", round_ms(statistics.median(warm)))
         metric(metrics, "transform.warm_max_rss_mib", max(warm_rss) if warm_rss else None)
 
-        build_command = [str(cli), "build", str(project), "--log-level", "error"]
-        cold, cold_rss, _ = run_timed(build_command, timeout=args.timeout)
-        metric(metrics, "build.cold_ms", cold)
-        metric(metrics, "build.cold_max_rss_mib", cold_rss)
-        warm, warm_rss, _ = run_timed(build_command, timeout=args.timeout)
-        metric(metrics, "build.warm_ms", warm)
-        metric(metrics, "build.warm_max_rss_mib", warm_rss)
-
         dev_port = free_port()
         dev_log = temporary / "dev.log"
         dev = ServerProcess(
@@ -491,9 +615,16 @@ def measure(args):
                 dev.process, dev_port, "/", "/src/main.ts", args.timeout * 1000, dev_log
             )
             metric(metrics, "dev.startup_ms", startup)
+            metric(metrics, "dev.startup_cold_ms", startup)
             fetch_text(dev_port, "/src/main.ts")
+            browser_process = None
+            cdp = None
             websocket = HmrWebSocket(dev_port)
             try:
+                browser_process, cdp = start_chromium_cdp(
+                    f"http://127.0.0.1:{dev_port}/", temporary
+                )
+                wait_for_cdp_text(cdp, "PERF_MARKER_INITIAL", 10000)
                 hello = websocket.read_message(timeout=5)
                 if "connected" not in hello:
                     raise RuntimeError(f"unexpected HMR handshake message: {hello}")
@@ -505,24 +636,54 @@ def measure(args):
                 if "update" not in message and "full-reload" not in message:
                     raise RuntimeError(f"unexpected HMR change message: {message}")
                 metric(metrics, "dev.hmr_update_ms", round_ms(monotonic_ms() - hmr_started))
+                invalidation_deadline = hmr_started + min(args.timeout * 1000, 10000)
+                while monotonic_ms() < invalidation_deadline:
+                    try:
+                        _, body = fetch_text(dev_port, "/src/main.ts", timeout=0.5)
+                        if marker in body:
+                            break
+                    except (OSError, urllib.error.URLError, http.client.HTTPException):
+                        pass
+                    time.sleep(0.02)
+                else:
+                    raise RuntimeError("dev server did not invalidate the edited module")
+                metric(metrics, "dev.hmr_invalidation_ms", round_ms(monotonic_ms() - hmr_started))
+                browser_deadline = hmr_started + min(args.timeout * 1000, 10000)
+                while monotonic_ms() < browser_deadline:
+                    try:
+                        value = cdp.evaluate(
+                            "document.getElementById('perf-root') && document.getElementById('perf-root').textContent"
+                        )
+                    except RuntimeError:
+                        value = None
+                    if value == marker:
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise RuntimeError("browser did not apply the HMR update")
+                metric(metrics, "dev.hmr_browser_update_ms", round_ms(monotonic_ms() - hmr_started))
             finally:
                 websocket.close()
-            invalidation_started = hmr_started
-            hmr_timeout = invalidation_started + min(args.timeout * 1000, 10000)
-            while monotonic_ms() < hmr_timeout:
-                try:
-                    _, body = fetch_text(dev_port, "/src/main.ts", timeout=0.5)
-                    if marker in body:
-                        break
-                except (OSError, urllib.error.URLError, http.client.HTTPException):
-                    pass
-                time.sleep(0.02)
-            else:
-                raise RuntimeError("dev server did not invalidate the edited module")
-            metric(metrics, "dev.hmr_invalidation_ms", round_ms(monotonic_ms() - invalidation_started))
+                if cdp:
+                    cdp.close()
+                if browser_process:
+                    browser_process.terminate()
+                    try:
+                        browser_process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        browser_process.kill()
+                        browser_process.wait(timeout=5)
         finally:
             dev_rss = dev.stop()
         metric(metrics, "dev.max_rss_mib", dev_rss)
+
+        build_command = [str(cli), "build", str(project), "--log-level", "error"]
+        cold, cold_rss, _ = run_timed(build_command, timeout=args.timeout)
+        metric(metrics, "build.cold_ms", cold)
+        metric(metrics, "build.cold_max_rss_mib", cold_rss)
+        warm, warm_rss, _ = run_timed(build_command, timeout=args.timeout)
+        metric(metrics, "build.warm_ms", warm)
+        metric(metrics, "build.warm_max_rss_mib", warm_rss)
 
         preview_port = free_port()
         preview_log = temporary / "preview.log"
