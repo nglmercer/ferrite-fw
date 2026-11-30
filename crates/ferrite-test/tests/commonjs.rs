@@ -26,7 +26,7 @@ Object.assign(module.exports, { extra: true });
 exports.__esModule = true;
 exports.default = 'inner-default';
 "#),
-        ("barrel.cjs", "module.exports = require('./math.cjs');"),
+        ("barrel.cjs", "module.exports = module.require('./math.cjs');"),
         ("a.cjs", "exports.name = 'a'; const b = require('./b.cjs'); exports.peer = b.seen;"),
         ("b.cjs", "exports.seen = require('./a.cjs').name;"),
         ("conditional.cjs", "module.exports = false ? require('./unused.cjs') : 3;"),
