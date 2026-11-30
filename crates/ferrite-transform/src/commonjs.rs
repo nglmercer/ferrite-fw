@@ -322,7 +322,7 @@ pub fn commonjs_factory(
     let (file_path, _, _) = module_id.split_query_fragment();
     let file = serde_json::to_string(file_path)?;
     let dir = serde_json::to_string(file_path.rsplit_once('/').map_or("/", |(dir, _)| dir))?;
-    prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}}}\nthrow new Error('Unsupported require in ' + {file} + ': ' + specifier); }}\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
+    prefix.push_str(&format!("var __ferrite_cache;\nexport function {CJS_REQUIRE_EXPORT}() {{\nif (__ferrite_cache) return __ferrite_cache.exports;\nvar module = __ferrite_cache = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nfunction require(specifier) {{ switch (specifier) {{\n{cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
     let suffix = format!("\n}}).call(module.exports, module, module.exports, require, {file}, {dir});\nmodule.loaded = true; return module.exports;\n}} catch (error) {{ __ferrite_cache = undefined; throw error; }}\n}}\n");
     let start = if code.starts_with("#!") {
         code.find('\n').unwrap_or(code.len())

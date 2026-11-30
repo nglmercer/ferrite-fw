@@ -38,7 +38,7 @@ exports.default = 'inner-default';
         ("present.cjs", "exports.value = 'present';"),
         (
             "optional.cjs",
-            "let value = 'fallback'; try { value = require('./present.cjs').value; require('./missing-optional.cjs'); } catch {} module.exports = value;",
+            "let value = 'fallback'; try { value = require('./present.cjs').value; require('./missing-optional.cjs'); } catch (error) { if (!error || error.code !== 'MODULE_NOT_FOUND') throw error; } module.exports = value;",
         ),
         ("data.json", "{\"answer\":42}"),
     ])
