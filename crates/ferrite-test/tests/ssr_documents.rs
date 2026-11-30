@@ -501,3 +501,45 @@ async fn removing_ssr_entry_discards_stale_server_output() {
     assert_eq!(files, vec![p.root.join("dist/server/ssr-manifest.json")]);
     assert!(p.root.join("dist/index.html").is_file());
 }
+
+#[tokio::test]
+async fn relative_base_documents_route_and_rewrite_assets_by_depth() {
+    let p = fixture();
+    let mut c = config(&p);
+    c.base = "./".into();
+    let server = ferrite::DevServer::new_without_watcher(c.clone(), vec![])
+        .await
+        .unwrap();
+    let dev_adapter = ferrite::create_dev_ssr_adapter(
+        &server,
+        &c,
+        &std::fs::read_to_string(p.root.join("index.html")).unwrap(),
+    )
+    .await
+    .unwrap();
+    let dev_nested = html(dev_adapter.as_ref(), "/admin/users?x=1").await;
+    assert!(dev_nested.contains("<h1>admin</h1>"), "{dev_nested}");
+    server.close();
+
+    let reports = ferrite::Builder::new(c.clone(), vec![])
+        .build_app()
+        .await
+        .unwrap();
+    let artifact = ferrite::SsrRendererArtifact::read(&reports[1].out_dir).unwrap();
+    let built = artifact
+        .into_adapter(
+            Arc::new(ferrite::runtime::quickjs::QuickJsRuntime::with_defaults()),
+            std::fs::read_to_string(p.root.join("dist/index.html")).unwrap(),
+            "./",
+        )
+        .unwrap();
+    let nested = html(built.as_ref(), "/admin/users?x=1").await;
+    assert!(nested.contains("<h1>admin</h1>"), "{nested}");
+    assert!(nested.contains("../assets/"), "{nested}");
+    assert!(nested.contains("../ssr-assets/"), "{nested}");
+    assert!(!nested.contains("src='./assets/"), "{nested}");
+    let root = html(built.as_ref(), "/").await;
+    assert!(root.contains("<h1>home"), "{root}");
+    assert!(root.contains("./assets/"), "{root}");
+    assert!(root.contains("./ssr-assets/"), "{root}");
+}

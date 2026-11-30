@@ -58,6 +58,18 @@ embedded JavaScript runtimes rather than Rust-native compilers; type dependency
 edge cases and cross-platform release matrices
 require continued acceptance before the full production claim is complete. Compiler parity work should prefer maintained upstream/community implementations over in-repo compiler rewrites.
 
+## Relative-base SSR and prerendering
+
+With `base = "./"`, generated SSR shells and preload URLs are depth-aware. A
+`src` or `href` value beginning with `./` in an SSR shell is treated as a
+deployment-root-relative framework URL: `/products/item` receives `../` asset
+prefixes, while a prerendered `/products/item/index.html` receives `../../`
+because the materialized file is one directory deeper. Renderer-produced HTML
+inside the outlet is not rewritten, so application-controlled relative links
+keep their normal document-relative behavior. Dynamic SSR derives depth from
+the request path; static generation passes the final output-file depth
+explicitly. Absolute bases such as `/` or `/app/` are unchanged.
+
 ## Performance smoke budgets
 
 ```bash

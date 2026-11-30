@@ -19,6 +19,10 @@ pub struct SsrRendererArtifact {
     pub stylesheets: Vec<String>,
 }
 
+pub(crate) fn is_relative_base(base: &str) -> bool {
+    matches!(base, "" | "." | "./")
+}
+
 impl SsrRendererArtifact {
     pub const VERSION: u32 = 2;
     pub const FILE_NAME: &'static str = "renderer.json";
@@ -99,7 +103,8 @@ impl SsrRendererArtifact {
         let adapter = std::sync::Arc::new(
             ferrite_ssr::JsSsrAdapter::new_graph(runtime, self.graph)?
                 .with_shell(shell)
-                .with_streaming(streaming),
+                .with_streaming(streaming)
+                .with_relative_base_assets(is_relative_base(base)),
         );
         let mut seen = HashSet::new();
         let styles: Vec<_> = self

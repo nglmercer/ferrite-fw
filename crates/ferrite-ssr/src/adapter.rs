@@ -115,6 +115,7 @@ pub struct JsSsrAdapter {
     export: String,
     shell: Option<String>,
     streaming: bool,
+    relative_base_assets: bool,
 }
 
 impl JsSsrAdapter {
@@ -129,6 +130,7 @@ impl JsSsrAdapter {
             export: "render".to_string(),
             shell: None,
             streaming: false,
+            relative_base_assets: false,
         }
     }
 
@@ -238,6 +240,99 @@ impl JsSsrAdapter {
         self.shell = Some(shell.into());
         self
     }
+
+    /// Rewrite generated `./` shell and preload URLs for the document depth.
+    /// This is used only for relative-base output; absolute bases are already
+    /// independent of the route at which the document is served.
+    #[must_use]
+    pub fn with_relative_base_assets(mut self, enabled: bool) -> Self {
+        self.relative_base_assets = enabled;
+        self
+    }
+}
+
+fn document_depth(uri: &str) -> usize {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let segments = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .count();
+    if segments == 0 {
+        0
+    } else if path.ends_with('/') {
+        segments
+    } else {
+        segments - 1
+    }
+}
+
+fn depth_prefix(depth: usize) -> String {
+    if depth == 0 {
+        "./".into()
+    } else {
+        "../".repeat(depth)
+    }
+}
+
+fn rewrite_relative_url(value: &str, depth: usize) -> String {
+    value
+        .strip_prefix("./")
+        .map(|suffix| format!("{}{suffix}", depth_prefix(depth)))
+        .unwrap_or_else(|| value.to_string())
+}
+
+fn rewrite_relative_preloads(files: &[String], depth: usize) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| rewrite_relative_url(file, depth))
+        .collect()
+}
+
+fn rewrite_relative_shell_urls(shell: &str, depth: usize) -> String {
+    let mut output = shell.to_string();
+    for (prefix, quote) in [
+        ("src=\"", '"'),
+        ("href=\"", '"'),
+        ("src='", '\''),
+        ("href='", '\''),
+    ] {
+        let mut rewritten = String::with_capacity(output.len());
+        let mut remaining = output.as_str();
+        while let Some(offset) = remaining.find(prefix) {
+            let value_start = offset + prefix.len();
+            rewritten.push_str(&remaining[..value_start]);
+            let tail = &remaining[value_start..];
+            let Some(end) = tail.find(quote) else {
+                rewritten.push_str(tail);
+                remaining = "";
+                break;
+            };
+            let value = &tail[..end];
+            rewritten.push_str(&rewrite_relative_url(value, depth));
+            remaining = &tail[end..];
+        }
+        rewritten.push_str(remaining);
+        output = rewritten;
+    }
+    output
+}
+
+fn shell_inputs<'a>(
+    shell: &'a str,
+    preload: &'a [String],
+    enabled: bool,
+    depth: usize,
+) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, [String]>) {
+    if !enabled {
+        return (
+            std::borrow::Cow::Borrowed(shell),
+            std::borrow::Cow::Borrowed(preload),
+        );
+    }
+    (
+        std::borrow::Cow::Owned(rewrite_relative_shell_urls(shell, depth)),
+        std::borrow::Cow::Owned(rewrite_relative_preloads(preload, depth)),
+    )
 }
 
 #[async_trait::async_trait]
@@ -249,6 +344,7 @@ impl SsrAdapter for JsSsrAdapter {
         } else {
             context.url.clone()
         };
+        let asset_depth = context.asset_depth.unwrap_or_else(|| document_depth(&url));
         let environment = RuntimeEnvironment {
             ssr: true,
             request_id: None,
@@ -296,7 +392,13 @@ impl SsrAdapter for JsSsrAdapter {
                         "streaming shell requires exactly one ssr-outlet".into(),
                     ));
                 }
-                let shell = inject_shell(shell, "<!--ssr-outlet-->", &context.preload);
+                let (shell, preload) = shell_inputs(
+                    shell,
+                    &context.preload,
+                    self.relative_base_assets,
+                    asset_depth,
+                );
+                let shell = inject_shell(&shell, "<!--ssr-outlet-->", &preload);
                 let (prefix, suffix) = shell
                     .split_once("<!--ssr-outlet-->")
                     .expect("validated outlet");
@@ -325,7 +427,13 @@ impl SsrAdapter for JsSsrAdapter {
             .await?;
         let mut response = js_render_response(result, &self.export)?;
         if let (Some(shell), crate::RenderBody::Full(html)) = (&self.shell, &mut response.body) {
-            *html = inject_shell(shell, html, &context.preload);
+            let (shell, preload) = shell_inputs(
+                shell,
+                &context.preload,
+                self.relative_base_assets,
+                asset_depth,
+            );
+            *html = inject_shell(&shell, html, &preload);
         }
         Ok(response)
     }
@@ -468,6 +576,48 @@ mod rquickjs_tests {
             .headers
             .iter()
             .any(|(name, value)| name == "x-engine" && value == "rquickjs"));
+    }
+
+    #[tokio::test]
+    async fn relative_base_shell_and_preloads_use_document_depth() {
+        let graph = CompiledModuleGraph {
+            entry: "/entry.js".into(),
+            modules: vec![CompiledModule {
+                id: "/entry.js".into(),
+                code: "export function render() { return '<a href=\"./body\">body</a>'; }".into(),
+                url: None,
+            }],
+        };
+        let runtime: Arc<dyn JsRuntime> =
+            Arc::new(ferrite_runtime::quickjs::QuickJsRuntime::with_defaults());
+        let adapter = JsSsrAdapter::new_graph(runtime, graph)
+            .unwrap()
+            .with_shell("<head></head><body><script src='./assets/app.js'></script><!--ssr-outlet--></body>")
+            .with_relative_base_assets(true);
+        let response = adapter
+            .render(
+                SsrHttpRequest {
+                    method: "GET".into(),
+                    uri: "/products/item".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+                SsrContext {
+                    preload: vec!["./ssr-assets/assets/app.css".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let crate::RenderBody::Full(html) = response.body else {
+            panic!("expected full body");
+        };
+        assert!(html.contains("src='../assets/app.js'"), "{html}");
+        assert!(
+            html.contains("href=\"../ssr-assets/assets/app.css\""),
+            "{html}"
+        );
+        assert!(html.contains("<a href=\"./body\">body</a>"), "{html}");
     }
 
     #[tokio::test]

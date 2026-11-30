@@ -117,3 +117,37 @@ async fn real_ssr_prerender_is_deterministic_private_and_transactional() {
         std::fs::read(output.join("prerender-manifest.json")).unwrap()
     );
 }
+
+/// Relative-base SSG rewrites generated asset URLs for the materialized file depth.
+#[cfg(feature = "rquickjs")]
+#[tokio::test]
+async fn relative_base_prerender_rewrites_assets_by_file_depth() {
+    let project = ferrite_test::TempProject::new(&[
+        ("index.html", "<html><head></head><body><!--ssr-outlet--><script type='module' src='/src/main.ts'></script></body></html>"),
+        ("src/main.ts", "import './main.css'; globalThis.prerenderClient = true;"),
+        ("src/main.css", "body { color: red; }"),
+        ("src/entry-server.ts", "import './main.css'; export function render(url: string) { return `<h1>generated ${url}</h1>`; }"),
+    ]);
+    let mut config = project.resolve_config_mode("production");
+    config.runtime.backend = "rquickjs".into();
+    config.base = "./".into();
+    let builder = ferrite::Builder::new(config, Vec::new());
+    builder
+        .prerender(&["/products/item".into(), "/".into()])
+        .await
+        .unwrap();
+    let output = project.root.join("dist");
+    let root = std::fs::read_to_string(output.join("index.html")).unwrap();
+    let nested = std::fs::read_to_string(output.join("products/item/index.html")).unwrap();
+    assert!(root.contains("generated /"), "{root}");
+    assert!(nested.contains("generated /products/item"), "{nested}");
+    fn has_attr(html: &str, attr: &str, prefix: &str) -> bool {
+        html.contains(&format!("{attr}=\"{prefix}")) || html.contains(&format!("{attr}='{prefix}"))
+    }
+    assert!(has_attr(&root, "src", "./assets/"), "{root}");
+    assert!(has_attr(&root, "href", "./ssr-assets/"), "{root}");
+    assert!(has_attr(&nested, "src", "../../assets/"), "{nested}");
+    assert!(has_attr(&nested, "href", "../../ssr-assets/"), "{nested}");
+    assert!(!has_attr(&nested, "src", "./assets/"), "{nested}");
+    assert!(!has_attr(&nested, "href", "./ssr-assets/"), "{nested}");
+}
