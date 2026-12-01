@@ -1248,6 +1248,7 @@ dependencies = [
  "ferrite-core",
  "form_urlencoded",
  "futures",
+ "getrandom 0.2.17",
  "indexmap",
  "libc",
  "rquickjs",

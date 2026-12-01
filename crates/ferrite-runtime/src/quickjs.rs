@@ -859,6 +859,24 @@ fn serialize_guest_url_search(pairs_json: String) -> String {
     serializer.finish()
 }
 
+fn guest_random_hex(length: f64) -> String {
+    if !length.is_finite() || length.fract() != 0.0 || length < 0.0 || length > 65536.0 {
+        return String::new();
+    }
+    let length = length as usize;
+    let mut bytes = vec![0u8; length];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        return String::new();
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(length * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
 struct GraphResolver;
 impl Resolver for GraphResolver {
     fn resolve<'js>(
@@ -1013,6 +1031,8 @@ impl Engine {
                 ctx.globals().set("__ferriteMutateUrl", mutate_url)?;
                 ctx.globals().set("__ferriteParseUrlSearch", parse_url_search)?;
                 ctx.globals().set("__ferriteSerializeUrlSearch", serialize_url_search)?;
+                let random_hex = Function::new(ctx.clone(), guest_random_hex)?;
+                ctx.globals().set("__ferriteRandomHex", random_hex)?;
                 ctx.eval::<(), _>(
                     r#"
 if (typeof console === 'undefined') globalThis.console = {log(){},info(){},warn(){},error(){},debug(){},trace(){}};
@@ -1418,6 +1438,34 @@ if (typeof URL === 'undefined') {
   }
   globalThis.URLSearchParams = FerriteURLSearchParams;
   globalThis.URL = FerriteURL;
+}
+
+if (typeof crypto === 'undefined') globalThis.crypto = {};
+if (typeof crypto.getRandomValues !== 'function') {
+  crypto.getRandomValues = function getRandomValues(array) {
+    if (!ArrayBuffer.isView(array) || array instanceof DataView || /^Float(32|64)Array$/.test(array.constructor && array.constructor.name)) {
+      throw new TypeError('crypto.getRandomValues requires an integer typed array');
+    }
+    const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+    if (bytes.length > 65536) {
+      const error = new Error('crypto.getRandomValues byte length exceeds 65536');
+      error.name = 'QuotaExceededError';
+      throw error;
+    }
+    const hex = globalThis.__ferriteRandomHex(bytes.length);
+    if (hex.length !== bytes.length * 2) throw new Error('secure randomness unavailable');
+    for (let index = 0; index < bytes.length; index++) bytes[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    return array;
+  };
+}
+if (typeof crypto.randomUUID !== 'function') {
+  crypto.randomUUID = function randomUUID() {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0'));
+    return hex[0] + hex[1] + hex[2] + hex[3] + '-' + hex[4] + hex[5] + '-' + hex[6] + hex[7] + '-' + hex[8] + hex[9] + '-' + hex.slice(10).join('');
+  };
 }
 
 if (typeof globalThis.__ferriteStreamBytes === 'undefined') {
@@ -2211,6 +2259,63 @@ mod tests {
         assert_eq!(json["record"], "yes");
         assert_eq!(json["canParseRelative"], true);
         assert_eq!(json["canParseInvalid"], false);
+    }
+
+    #[tokio::test]
+    async fn quickjs_crypto_random_values_and_uuid() {
+        let runtime = QuickJsRuntime::with_defaults();
+        let graph = graph(
+            r#"export function render() {
+              const bytes = new Uint8Array(32);
+              const returned = crypto.getRandomValues(bytes);
+              const nonzero = Array.from(bytes).some((byte) => byte !== 0);
+              const first = crypto.randomUUID();
+              const second = crypto.randomUUID();
+              const valid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(first);
+              const int16 = new Int16Array(4);
+              crypto.getRandomValues(int16);
+              const viewFilled = Array.from(new Uint8Array(int16.buffer)).some((byte) => byte !== 0);
+              let quota = false;
+              try { crypto.getRandomValues(new Uint8Array(65537)); }
+              catch (error) { quota = error && error.name === 'QuotaExceededError'; }
+              let floatsRejected = false;
+              try { crypto.getRandomValues(new Float32Array(1)); }
+              catch (error) { floatsRejected = error instanceof TypeError; }
+              return {
+                sameObject: returned === bytes,
+                nonzero,
+                valid,
+                distinct: first !== second,
+                viewFilled,
+                quota,
+                floatsRejected
+              };
+            }"#,
+        );
+        let value = runtime
+            .invoke_module_graph(
+                graph,
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let json = crate::js_value_to_json(&value).unwrap();
+        for key in [
+            "sameObject",
+            "nonzero",
+            "valid",
+            "distinct",
+            "viewFilled",
+            "quota",
+            "floatsRejected",
+        ] {
+            assert_eq!(json[key], true, "{key}: {json}");
+        }
     }
 
     #[tokio::test]
