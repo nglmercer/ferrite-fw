@@ -15,10 +15,11 @@ import cycle from './a.cjs';
 import conditional from './conditional.cjs';
 import nullValue from './null.cjs';
 import optional from './optional.cjs';
+import optionalPackage from './optional-package.cjs';
 import resolution from './resolve.cjs';
 import exportErrors from './export-errors.cjs';
 import cacheResult from './cache.cjs';
-window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default, optionalSame: namespace.optionalSame, optionalReexport, optional, resolution, exportErrors, cacheResult };
+window.result = { answer, hyphen, getter, extra, same: namespace.default === math, reexport: namespace.answer, cycle: cycle.peer, conditional, nullValue, runs: globalThis.runs, lazy: globalThis.shouldNotRun || 0, esmMarker: math.__esModule, nestedDefault: math.default, optionalSame: namespace.optionalSame, optionalReexport, optional, optionalPackage, resolution, exportErrors, cacheResult };
 document.querySelector('#count').onclick = event => event.target.textContent = String(Number(event.target.textContent) + math.answer);
 "#),
         ("math.cjs", r#"
@@ -43,6 +44,10 @@ exports.json = json;
         (
             "optional.cjs",
             "let value = 'fallback'; try { value = require('./present.cjs').value; require('./missing-optional.cjs'); } catch (error) { if (!error || error.code !== 'MODULE_NOT_FOUND') throw error; } module.exports = value;",
+        ),
+        (
+            "optional-package.cjs",
+            "let value = 'fallback'; try { value = require('latepkg').value; } catch (error) { if (!error || error.code !== 'MODULE_NOT_FOUND') throw error; } module.exports = value;",
         ),
         (
             "resolve.cjs",
@@ -121,6 +126,33 @@ async fn maps_exports_cache_and_library_parity() {
     assert!(after_optional
         .code
         .contains("case \"./missing-optional.cjs\":"));
+    let package_factory_id = "/optional-package.cjs?ferrite-cjs-factory";
+    let before_package = server
+        .pipeline_module(&ModuleId::new(package_factory_id), None, "client")
+        .await
+        .unwrap();
+    assert!(before_package
+        .dependencies
+        .iter()
+        .any(|path| path.ends_with("node_modules/latepkg/package.json")
+            || path.ends_with("ferrite.lock")));
+    std::fs::create_dir_all(project.root.join("node_modules/latepkg")).unwrap();
+    std::fs::write(
+        project.root.join("node_modules/latepkg/package.json"),
+        "{\"name\":\"latepkg\",\"main\":\"index.js\"}",
+    )
+    .unwrap();
+    std::fs::write(
+        project.root.join("node_modules/latepkg/index.js"),
+        "exports.value = 'installed';",
+    )
+    .unwrap();
+    let after_package = server
+        .pipeline_module(&ModuleId::new(package_factory_id), None, "client")
+        .await
+        .unwrap();
+    assert_ne!(before_package.code, after_package.code);
+    assert!(after_package.code.contains("case \"latepkg\":"));
     let library = Ferrite::new(config, vec![]).unwrap();
     let result = library
         .transform_request(ModuleRequest {
@@ -310,7 +342,7 @@ async fn assert_result(page: &ferrite_e2e::Page, answer: u32) {
     let result: serde_json::Value = page.evaluate("window.result").await.unwrap();
     assert_eq!(
         result,
-        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default", "optionalSame": true, "optionalReexport": answer, "optional": "present", "resolution": { "present": "/present.cjs", "modulePresent": "/present.cjs", "missing": "caught" }, "exportErrors": { "requireCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "resolveCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "missingFileCode": "MODULE_NOT_FOUND" }, "cacheResult": { "initial": 1, "sameEntry": true, "reloaded": 2, "cacheHit": true, "sharedAcrossFactories": true, "jsonReloaded": true, "negativeZero": true, "reloadedNegativeZero": true, "replacement": "replacement" } })
+        serde_json::json!({ "answer": answer, "hyphen": "literal", "getter": 7, "extra": true, "same": true, "reexport": answer, "cycle": "a", "conditional": 3, "nullValue": null, "runs": 1, "lazy": 0, "esmMarker": true, "nestedDefault": "inner-default", "optionalSame": true, "optionalReexport": answer, "optional": "present", "optionalPackage": "fallback", "resolution": { "present": "/present.cjs", "modulePresent": "/present.cjs", "missing": "caught" }, "exportErrors": { "requireCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "resolveCode": "ERR_PACKAGE_PATH_NOT_EXPORTED", "missingFileCode": "MODULE_NOT_FOUND" }, "cacheResult": { "initial": 1, "sameEntry": true, "reloaded": 2, "cacheHit": true, "sharedAcrossFactories": true, "jsonReloaded": true, "negativeZero": true, "reloadedNegativeZero": true, "replacement": "replacement" } })
     );
     assert!(page.page_errors().is_empty(), "{:?}", page.page_errors());
 }

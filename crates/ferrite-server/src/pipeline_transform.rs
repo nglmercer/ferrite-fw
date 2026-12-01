@@ -463,6 +463,15 @@ impl DevServer {
         importer: &ferrite_core::ModuleId,
         specifier: &str,
     ) -> Vec<String> {
+        if is_bare_specifier(specifier) {
+            return self
+                .inner
+                .client_resolver
+                .unresolved_package_candidates(specifier, importer)
+                .into_iter()
+                .map(|path| ferrite_core::normalize_path(&path))
+                .collect();
+        }
         if !(specifier.starts_with("./") || specifier.starts_with("../")) {
             return Vec::new();
         }

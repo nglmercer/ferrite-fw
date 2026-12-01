@@ -281,6 +281,95 @@ impl Resolver {
         file_probe_candidates(&file, &self.extensions)
     }
 
+    /// Package paths whose creation can repair an unresolved bare import.
+    /// The lockfile is always included because Ferrite-managed installation
+    /// records dependency edges there even when package contents live in the store.
+    pub fn unresolved_package_candidates(
+        &self,
+        specifier: &str,
+        importer: &ModuleId,
+    ) -> Vec<PathBuf> {
+        let (specifier, _) = split_query(specifier);
+        if specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier.starts_with('/')
+            || specifier.starts_with("node:")
+            || specifier.contains(":")
+        {
+            return Vec::new();
+        }
+        let (name, subpath) = split_package(specifier);
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let mut candidates = vec![self.lockfile.clone()];
+        if self.lockfile.is_file() {
+            if let Ok(lock) = ferrite_npm::Lockfile::read(&self.lockfile) {
+                for package in &lock.package {
+                    let dir = package.path.as_ref().map_or_else(
+                        || self.npm_store.join(package.id()),
+                        |path| self.root.join(path),
+                    );
+                    candidates.push(dir.join("package.json"));
+                }
+            }
+        }
+        let mut dir = self.importer_dir(importer);
+        loop {
+            if is_under(&dir, &self.root) {
+                let package_dir = dir.join("node_modules").join(&name);
+                candidates.push(package_dir.join("package.json"));
+                for entry in ["index", "main"] {
+                    candidates.extend(
+                        self.extensions
+                            .iter()
+                            .map(|ext| package_dir.join(format!("{entry}{ext}"))),
+                    );
+                }
+                if !subpath.is_empty() {
+                    candidates.extend(file_probe_candidates(
+                        &package_dir.join(subpath.trim_start_matches('/')),
+                        &self.extensions,
+                    ));
+                }
+                if package_dir.is_dir() {
+                    if let Ok(Some(pkg)) = read_package_json(&package_dir) {
+                        for entry in [&pkg.module, &pkg.main].into_iter().flatten() {
+                            candidates.extend(file_probe_candidates(
+                                &package_dir.join(entry.trim_start_matches("./")),
+                                &self.extensions,
+                            ));
+                        }
+                        if let Some(exports) = pkg.exports {
+                            let export_subpath = if subpath.is_empty() {
+                                ".".to_string()
+                            } else {
+                                format!(".{subpath}")
+                            };
+                            if let Ok(Some(target)) = resolve_package_map(
+                                &exports,
+                                &export_subpath,
+                                &self.conditions,
+                                MapKind::Exports,
+                            ) {
+                                if let Some(relative) = target.strip_prefix("./") {
+                                    let (path, _) = crate::exports::split_target_suffix(relative);
+                                    candidates.push(package_dir.join(path));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if dir == self.root || !dir.pop() {
+                break;
+            }
+        }
+        candidates.sort();
+        candidates.dedup();
+        candidates
+    }
+
     /// Directory containing the importer.
     pub(crate) fn importer_dir(&self, importer: &ModuleId) -> PathBuf {
         let (path, _) = importer.split_query();
