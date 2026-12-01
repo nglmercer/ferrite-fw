@@ -49,7 +49,11 @@ pub(crate) async fn dev(
     }
     let server = ferrite::create_server(config).await?;
     let resolved = server.inner().config.clone();
-    let discovered_entry = ferrite::config::resolve_js_server_entry(&resolved)?.is_some();
+    let discovered_entry = if args.no_ssr {
+        false
+    } else {
+        ferrite::config::resolve_js_server_entry(&resolved)?.is_some()
+    };
     let enable_ssr = should_enable_ssr(ssr, args.no_ssr, discovered_entry)?;
     let ssr_mode = if enable_ssr {
         String::from("enabled (rquickjs entry-server)")
