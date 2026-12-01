@@ -81,6 +81,9 @@ pub(crate) struct DevArgs {
     /// Disable HMR.
     #[arg(long)]
     pub(crate) no_hmr: bool,
+    /// Disable automatic SSR for projects with a configured SSR entry.
+    #[arg(long)]
+    pub(crate) no_ssr: bool,
     /// Embedded runtime backend (`auto`, `none`, `rquickjs`).
     #[arg(long)]
     pub(crate) runtime: Option<String>,
@@ -390,6 +393,15 @@ mod tests {
         assert_eq!(args.ssr_runtime.as_deref(), Some("rquickjs"));
         assert_eq!(args.rendering, "ssr");
         assert!(args.dry_run);
+    }
+
+    #[test]
+    fn dev_parses_no_ssr_escape_hatch() {
+        let cli = Cli::try_parse_from(["ferrite", "dev", "--no-ssr"]).unwrap();
+        let Command::Dev(args) = cli.command else {
+            panic!("expected dev");
+        };
+        assert!(args.no_ssr);
     }
 
     #[test]

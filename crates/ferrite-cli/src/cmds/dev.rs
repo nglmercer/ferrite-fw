@@ -6,6 +6,19 @@ use crate::root_of;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+fn should_enable_ssr(
+    explicit: bool,
+    no_ssr: bool,
+    configured_entry: bool,
+) -> ferrite::Result<bool> {
+    if explicit && no_ssr {
+        return Err(ferrite::FerriteError::Config(
+            "ferrite ssr cannot be combined with --no-ssr".into(),
+        ));
+    }
+    Ok((explicit || configured_entry) && !no_ssr)
+}
+
 pub(crate) async fn dev(
     args: DevArgs,
     config_arg: Option<PathBuf>,
@@ -36,8 +49,13 @@ pub(crate) async fn dev(
     }
     let server = ferrite::create_server(config).await?;
     let resolved = server.inner().config.clone();
-    let mut ssr_mode = String::from("client only");
-    if ssr {
+    let enable_ssr = should_enable_ssr(ssr, args.no_ssr, resolved.ssr.entry.is_some())?;
+    let ssr_mode = if enable_ssr {
+        String::from("enabled (rquickjs entry-server)")
+    } else {
+        String::from("client only")
+    };
+    if enable_ssr {
         if !ferrite::runtime::compiled_graph_backend_available(&resolved.runtime.backend) {
             return Err(ferrite::FerriteError::Other(format!(
                 "SSR requires a renderer-capable runtime; selected backend `{}` cannot execute entry-server. Select --runtime rquickjs with the rquickjs feature, or omit --ssr for client serving",
@@ -51,7 +69,6 @@ pub(crate) async fn dev(
                 ferrite::FerriteError::Other(format!("SSR initialization failed: {note}"))
             })?;
         server.set_ssr_adapter(adapter).await;
-        ssr_mode = String::from("enabled (rquickjs entry-server)");
     }
     println!();
     println!("  FERRITE v{}", ferrite::VERSION);
@@ -355,5 +372,19 @@ mod ssr_tests {
             .await
             .expect_err("adapter must not keep server alive");
         assert!(error.to_string().contains("closed"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_enable_ssr;
+
+    #[test]
+    fn dev_ssr_selection_defaults_from_config_with_escape_hatch() {
+        assert!(!should_enable_ssr(false, false, false).unwrap());
+        assert!(should_enable_ssr(false, false, true).unwrap());
+        assert!(!should_enable_ssr(false, true, true).unwrap());
+        assert!(should_enable_ssr(true, false, false).unwrap());
+        assert!(should_enable_ssr(true, true, true).is_err());
     }
 }
