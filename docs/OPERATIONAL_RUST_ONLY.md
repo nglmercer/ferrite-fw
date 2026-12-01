@@ -28,8 +28,9 @@ needed by framework runtimes rather than a full browser API surface. In addition
 to timers, UTF-8 `TextEncoder`/`TextDecoder` (including streaming decode),
 `structuredClone` and the explicit `ReadableStream` subset, `URL` and
 `URLSearchParams` are backed by Rust's WHATWG URL parser/form serializer in the
-host binary. Unsupported browser APIs still fail explicitly instead of being
-silently approximated.
+host binary. `crypto.getRandomValues` and `crypto.randomUUID` use operating-system
+secure randomness. Unsupported browser APIs still fail explicitly instead of
+being silently approximated.
 
 ## Inspect contract
 
