@@ -358,6 +358,13 @@ pub(crate) fn write_built_ssr_documents(
     config: &ferrite_config::ResolvedConfig,
 ) -> Result<SsrRendererArtifact> {
     let mut artifact = write_built_ssr_artifact(server_dir)?;
+    if let Ok(shell) = std::fs::read_to_string(config.out_dir().join("index.html")) {
+        crate::ssr_documents::remove_client_shell_duplicates(
+            &mut artifact.stylesheets,
+            config,
+            &shell,
+        );
+    }
     if config.out_dir().join("manifest.json").is_file() {
         crate::ssr_documents::write_documents(&mut artifact, server_dir, config)?;
     } else if !config.ssr.entries.is_empty() || config.ssr.shell.is_some() {

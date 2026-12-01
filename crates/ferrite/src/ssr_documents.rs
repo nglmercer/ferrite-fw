@@ -116,6 +116,32 @@ pub(crate) fn document_adapter(
         },
     )))
 }
+
+/// Remove SSR stylesheet preloads already present in the client shell when
+/// both emitted files are byte-identical. Server-only or differently chunked
+/// styles remain under `ssr-assets`; this only drops a redundant copy.
+pub(crate) fn remove_client_shell_duplicates(
+    stylesheets: &mut Vec<String>,
+    config: &ferrite_config::ResolvedConfig,
+    shell: &str,
+) {
+    let out_dir = config.out_dir();
+    let base = crate::loader::with_trailing_slash(&config.base);
+    stylesheets.retain(|file| {
+        let client = out_dir.join(file);
+        let ssr = out_dir.join("ssr-assets").join(file);
+        let identical = std::fs::read(&client)
+            .ok()
+            .zip(std::fs::read(&ssr).ok())
+            .is_some_and(|(client, ssr)| client == ssr);
+        if !identical {
+            return true;
+        }
+        let href = format!("{base}{file}");
+        !shell.contains(&format!("href=\"{href}\"")) && !shell.contains(&format!("href='{href}'"))
+    });
+}
+
 pub(crate) fn write_documents(
     artifact: &mut SsrRendererArtifact,
     server_dir: &Path,
@@ -154,16 +180,11 @@ pub(crate) fn write_documents(
         let shell = shell
             .map(|path| std::fs::read_to_string(config.out_dir().join(path)))
             .transpose()?;
-        if shell
-            .as_ref()
-            .map_or_else(
-                || std::fs::read_to_string(config.out_dir().join("index.html")),
-                |shell| Ok(shell.clone()),
-            )?
-            .matches("<!--ssr-outlet-->")
-            .count()
-            != 1
-        {
+        let effective_shell = shell.as_ref().map_or_else(
+            || std::fs::read_to_string(config.out_dir().join("index.html")),
+            |shell| Ok(shell.clone()),
+        )?;
+        if effective_shell.matches("<!--ssr-outlet-->").count() != 1 {
             return Err(FerriteError::Ssr(
                 "document shell requires exactly one ssr-outlet".into(),
             ));
@@ -173,10 +194,12 @@ pub(crate) fn write_documents(
         for module in &mut graph.modules {
             module.url = Some(module.id.clone());
         }
+        let mut stylesheets = entry.css.clone();
+        remove_client_shell_duplicates(&mut stylesheets, config, &effective_shell);
         artifact.documents.push(SsrDocumentArtifact {
             route,
             graph,
-            stylesheets: entry.css.clone(),
+            stylesheets,
             shell,
         });
     }

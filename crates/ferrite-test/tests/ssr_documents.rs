@@ -605,3 +605,44 @@ async fn relative_base_documents_route_and_rewrite_assets_by_depth() {
     assert!(root.contains("./assets/"), "{root}");
     assert!(root.contains("./ssr-assets/"), "{root}");
 }
+
+#[tokio::test]
+async fn built_ssr_drops_only_client_shell_style_duplicates() {
+    let p = ferrite_test::TempProject::new(&[
+        (
+            "index.html",
+            "<html><head></head><body><!--ssr-outlet--><script type='module' src='/src/main.js'></script></body></html>",
+        ),
+        ("src/main.js", "import './shared.css';"),
+        (
+            "src/entry-server.js",
+            "import './shared.css';import './server.css';export function render(){return '<h1>styled</h1>'}",
+        ),
+        ("src/shared.css", "h1{color:red}"),
+        ("src/server.css", "h1{background:blue}"),
+    ]);
+    let mut c = p.resolve_config_mode("production");
+    c.runtime.backend = "rquickjs".into();
+    c.ssr.entry = Some("src/entry-server.js".into());
+    let reports = ferrite::Builder::new(c.clone(), vec![])
+        .build_app()
+        .await
+        .unwrap();
+    let artifact = ferrite::SsrRendererArtifact::read(&reports[1].out_dir).unwrap();
+    assert_eq!(artifact.stylesheets.len(), 1, "{:?}", artifact.stylesheets);
+    let adapter = artifact
+        .into_adapter(
+            Arc::new(ferrite::runtime::quickjs::QuickJsRuntime::with_defaults()),
+            std::fs::read_to_string(p.root.join("dist/index.html")).unwrap(),
+            "/",
+        )
+        .unwrap();
+    let rendered = html(adapter.as_ref(), "/").await;
+    assert!(rendered.contains("<h1>styled</h1>"), "{rendered}");
+    assert_eq!(
+        rendered.matches("rel=\"stylesheet\"").count(),
+        2,
+        "{rendered}"
+    );
+    assert_eq!(rendered.matches("ssr-assets").count(), 1, "{rendered}");
+}
