@@ -808,7 +808,7 @@ fn mutate_guest_url(href: String, part: String, value: String) -> String {
                 let Some((host, port)) = split_guest_host_port(&value) else {
                     return false;
                 };
-                if mutated.set_host(Some(host)).is_err() {
+                if host.is_empty() || mutated.set_host(Some(host)).is_err() {
                     return false;
                 }
                 match port {
@@ -2122,6 +2122,12 @@ mod tests {
               const colonHostPreserved = colonHost.href;
               colonHost.hostname = 'other.example:443';
               const colonHostnameIgnored = colonHost.href;
+              const emptyHostFile = new URL('file://h/a');
+              emptyHostFile.host = ':';
+              const emptyHostFileIgnored = emptyHostFile.href;
+              const emptyHostCustom = new URL('foo://h:9/a');
+              emptyHostCustom.host = ':';
+              const emptyHostCustomIgnored = emptyHostCustom.href;
               const iterative = new URLSearchParams('a=1');
               const keysIterator = iterative.keys();
               const firstIteratorKey = keysIterator.next().value;
@@ -2138,6 +2144,7 @@ mod tests {
                 initial, mutated, paramsInitial, serializedAfter, keys, entries,
                 liveSerialized, liveAfterReplace, hostWithPort, hostWithoutPort, hostNameOnly,
                 loneSerialized, colonHostPreserved, colonHostnameIgnored,
+                emptyHostFileIgnored, emptyHostCustomIgnored,
                 firstIteratorKey, secondIteratorKey, visited: visited.join(','),
                 sequence, record, canParseRelative, canParseInvalid
               };
@@ -2195,6 +2202,8 @@ mod tests {
         assert_eq!(json["loneSerialized"], "a=1&x=%EF%BF%BD");
         assert_eq!(json["colonHostPreserved"], "https://new.example:8443/");
         assert_eq!(json["colonHostnameIgnored"], "https://new.example:8443/");
+        assert_eq!(json["emptyHostFileIgnored"], "file://h/a");
+        assert_eq!(json["emptyHostCustomIgnored"], "foo://h:9/a");
         assert_eq!(json["firstIteratorKey"], "a");
         assert_eq!(json["secondIteratorKey"], "b");
         assert_eq!(json["visited"], "a,b,c");
