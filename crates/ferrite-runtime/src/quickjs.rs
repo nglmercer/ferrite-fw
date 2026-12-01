@@ -889,16 +889,28 @@ if (typeof TextDecoder === 'undefined') {
       if (!['utf-8', 'utf8', 'unicode-1-1-utf-8'].includes(normalized)) throw new RangeError('unsupported text encoding');
       this.fatal = !!(options && options.fatal);
       this.ignoreBOM = !!(options && options.ignoreBOM);
+      this.pending = [];
+      this.bomChecked = false;
     }
     decode(input, options = {}) {
-      if (options && options.stream) throw new TypeError('streaming TextDecoder is unsupported');
-      if (input === undefined) return '';
-      const bytes = ArrayBuffer.isView(input)
-        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
-        : new Uint8Array(input);
+      const stream = !!(options && options.stream);
+      const incoming = input === undefined
+        ? []
+        : Array.from(ArrayBuffer.isView(input)
+          ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+          : new Uint8Array(input));
+      const bytes = this.pending.concat(incoming);
+      this.pending = [];
       let output = '';
       let index = 0;
-      if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) index = 3;
+      if (!this.bomChecked) {
+        if (bytes.length >= 3) {
+          if (!this.ignoreBOM && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) index = 3;
+          this.bomChecked = true;
+        } else if (!stream || (bytes.length > 0 && (bytes[0] !== 0xef || (bytes.length === 2 && bytes[1] !== 0xbb)))) {
+          this.bomChecked = true;
+        }
+      }
       const replacement = () => {
         if (this.fatal) throw new TypeError('invalid utf-8 input');
         output += '\ufffd';
@@ -943,6 +955,10 @@ if (typeof TextDecoder === 'undefined') {
           }
         }
         if (continuationCount < needed) {
+          if (stream && index + continuationCount + 1 >= bytes.length) {
+            this.pending = bytes.slice(index);
+            break;
+          }
           replacement();
           index += continuationCount + 1;
           continue;
@@ -951,6 +967,10 @@ if (typeof TextDecoder === 'undefined') {
         for (let part = 1; part <= needed; part++) value = (value << 6) | (bytes[index + part] & 63);
         output += String.fromCodePoint(value);
         index += needed + 1;
+      }
+      if (!stream) {
+        this.pending = [];
+        this.bomChecked = false;
       }
       return output;
     }
@@ -1559,6 +1579,30 @@ mod tests {
               const invalid = new TextDecoder().decode(new Uint8Array([0xed, 0xa0, 0x80]));
               const truncated = new TextDecoder().decode(new Uint8Array([0xe2, 0x82]));
               const interrupted = new TextDecoder().decode(new Uint8Array([0xe2, 0x82, 65]));
+              const streamer = new TextDecoder();
+              const streamed = [
+                streamer.decode(new Uint8Array([0xe2]), {stream: true}),
+                streamer.decode(new Uint8Array([0x82]), {stream: true}),
+                streamer.decode(new Uint8Array([0xac]), {stream: true}),
+              ].join('|');
+              const bomStreamer = new TextDecoder();
+              const streamedBom = [
+                bomStreamer.decode(new Uint8Array([0xef]), {stream: true}),
+                bomStreamer.decode(new Uint8Array([0xbb]), {stream: true}),
+                bomStreamer.decode(new Uint8Array([0xbf, 65]), {stream: true}),
+              ].join('|');
+              const reused = new TextDecoder();
+              reused.decode(new Uint8Array([65]));
+              const reusedBom = reused.decode(new Uint8Array([0xef, 0xbb, 0xbf, 65]));
+              const flushing = new TextDecoder();
+              flushing.decode(new Uint8Array([0xe2, 0x82]), {stream: true});
+              const flushed = flushing.decode();
+              let fatalIncomplete = false;
+              try {
+                const fatalStream = new TextDecoder('utf-8', {fatal: true});
+                fatalStream.decode(new Uint8Array([0xe2]), {stream: true});
+                fatalStream.decode();
+              } catch (error) { fatalIncomplete = error instanceof TypeError; }
               let fatal = false;
               try { new TextDecoder('utf-8', {fatal: true}).decode(new Uint8Array([0xff])); }
               catch (error) { fatal = error instanceof TypeError; }
@@ -1567,7 +1611,7 @@ mod tests {
                 shortRead: short.read, shortWritten: short.written,
                 decoded, bom, keptBomLength: keptBom.length, keptBomCode: keptBom.charCodeAt(0),
                 invalidLength: invalid.length, invalidCode: invalid.charCodeAt(0),
-                truncated, interrupted, fatal
+                truncated, interrupted, streamed, streamedBom, reusedBom, flushed, fatalIncomplete, fatal
               };
             }"#,
         );
@@ -1602,6 +1646,11 @@ mod tests {
         assert_eq!(json["invalidCode"], 65533.0);
         assert_eq!(json["truncated"], "�");
         assert_eq!(json["interrupted"], "�A");
+        assert_eq!(json["streamed"], "||€");
+        assert_eq!(json["streamedBom"], "||A");
+        assert_eq!(json["reusedBom"], "A");
+        assert_eq!(json["flushed"], "�");
+        assert_eq!(json["fatalIncomplete"], true);
         assert_eq!(json["fatal"], true);
     }
 
