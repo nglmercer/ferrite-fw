@@ -806,9 +806,14 @@ impl Engine {
                         }
                     }
                 })?;
+                let performance_start = Instant::now();
+                let performance_now = Function::new(ctx.clone(), move || {
+                    performance_start.elapsed().as_secs_f64() * 1000.0
+                })?;
                 ctx.globals().set("__ferriteSetTimeout", set_timeout)?;
                 ctx.globals().set("__ferriteSetInterval", set_interval)?;
                 ctx.globals().set("__ferriteClearTimeout", clear_timeout)?;
+                ctx.globals().set("__ferritePerformanceNow", performance_now)?;
                 ctx.eval::<(), _>(
                     r#"
 if (typeof console === 'undefined') globalThis.console = {log(){},info(){},warn(){},error(){},debug(){},trace(){}};
@@ -823,6 +828,62 @@ if (typeof setTimeout === 'undefined') {
     return globalThis.__ferriteSetInterval(function ferriteInterval() { callback(...args); }, Number(delay));
   };
   globalThis.clearInterval = function clearInterval(id) { globalThis.__ferriteClearTimeout(id); };
+}
+if (typeof queueMicrotask === 'undefined') {
+  globalThis.queueMicrotask = function queueMicrotask(callback) {
+    if (typeof callback !== 'function') throw new TypeError('queueMicrotask callback must be a function');
+    Promise.resolve().then(function ferriteMicrotask() { callback(); });
+  };
+}
+if (typeof performance === 'undefined') globalThis.performance = {};
+if (typeof performance.now !== 'function') {
+  performance.now = function now() { return globalThis.__ferritePerformanceNow(); };
+}
+if (typeof atob === 'undefined' || typeof btoa === 'undefined') {
+  const base64Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const invalidCharacter = () => {
+    const error = new Error('The string contains characters outside of the Latin1 range or invalid base64 input');
+    error.name = 'InvalidCharacterError';
+    return error;
+  };
+  globalThis.btoa = function btoa(input) {
+    input = String(input);
+    let output = '';
+    for (let index = 0; index < input.length; index += 3) {
+      const first = input.charCodeAt(index);
+      const second = index + 1 < input.length ? input.charCodeAt(index + 1) : NaN;
+      const third = index + 2 < input.length ? input.charCodeAt(index + 2) : NaN;
+      if (first > 0xff || second > 0xff || third > 0xff) throw invalidCharacter();
+      output += base64Chars[first >> 2];
+      output += base64Chars[((first & 3) << 4) | (Number.isNaN(second) ? 0 : second >> 4)];
+      output += Number.isNaN(second) ? '=' : base64Chars[((second & 15) << 2) | (Number.isNaN(third) ? 0 : third >> 6)];
+      output += Number.isNaN(third) ? '=' : base64Chars[third & 63];
+    }
+    return output;
+  };
+  globalThis.atob = function atob(input) {
+    input = String(input).replace(/[\t\n\f\r ]/g, '');
+    if (input.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(input)) throw invalidCharacter();
+    let output = '';
+    for (let index = 0; index < input.length; index += 4) {
+      const values = [];
+      let padding = 0;
+      for (let part = 0; part < 4; part++) {
+        const char = input[index + part];
+        if (char === '=') {
+          values.push(0);
+          padding++;
+        } else {
+          if (padding) throw invalidCharacter();
+          values.push(base64Chars.indexOf(char));
+        }
+      }
+      output += String.fromCharCode((values[0] << 2) | (values[1] >> 4));
+      if (padding < 2) output += String.fromCharCode(((values[1] & 15) << 4) | (values[2] >> 2));
+      if (padding < 1) output += String.fromCharCode(((values[2] & 3) << 6) | values[3]);
+    }
+    return output;
+  };
 }
 if (typeof TextEncoder === 'undefined') {
   class FerriteTextEncoder {
@@ -2149,6 +2210,46 @@ mod tests {
         );
         drop(first);
         open(runtime).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quickjs_web_platform_microtask_base64_and_performance_apis() {
+        let runtime = QuickJsRuntime::with_defaults();
+        let result = runtime
+            .invoke_module_graph(
+                graph(
+                    r#"export async function render() {
+                    const order = ['sync'];
+                    queueMicrotask(() => order.push('micro'));
+                    await Promise.resolve();
+                    const first = performance.now();
+                    await new Promise(resolve => setTimeout(resolve, 2));
+                    const second = performance.now();
+                    let invalid = '';
+                    try { btoa('Ā'); } catch (error) { invalid = error.name; }
+                    return [
+                        order.join('+'),
+                        btoa('hello'),
+                        atob(' aGVs\nbG8= '),
+                        atob('//4=').charCodeAt(0) + ',' + atob('//4=').charCodeAt(1),
+                        second >= first && first >= 0,
+                        invalid,
+                    ].join('|');
+                }"#,
+                ),
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, JsValue::String(ref value) if value == "sync+micro|aGVsbG8=|hello|255,254|true|InvalidCharacterError"),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
