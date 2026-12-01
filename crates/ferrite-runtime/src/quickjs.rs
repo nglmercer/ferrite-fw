@@ -961,9 +961,34 @@ if (typeof structuredClone === 'undefined') {
   globalThis.structuredClone = function structuredClone(value, seen = new Map()) {
     if (value === null || typeof value !== 'object') return value;
     if (seen.has(value)) return seen.get(value);
-    if (value instanceof Date) return new Date(value.getTime());
-    if (ArrayBuffer.isView(value)) return new value.constructor(value);
-    if (value instanceof ArrayBuffer) return value.slice(0);
+    if (value instanceof Date) { const clone = new Date(value.getTime()); seen.set(value, clone); return clone; }
+    if (value instanceof RegExp) {
+      const clone = new RegExp(value.source, value.flags);
+      clone.lastIndex = value.lastIndex;
+      seen.set(value, clone);
+      return clone;
+    }
+    if (value instanceof Map) {
+      const clone = new Map();
+      seen.set(value, clone);
+      for (const [key, entry] of value.entries()) clone.set(structuredClone(key, seen), structuredClone(entry, seen));
+      return clone;
+    }
+    if (value instanceof Set) {
+      const clone = new Set();
+      seen.set(value, clone);
+      for (const entry of value.values()) clone.add(structuredClone(entry, seen));
+      return clone;
+    }
+    if (value instanceof ArrayBuffer) { const clone = value.slice(0); seen.set(value, clone); return clone; }
+    if (ArrayBuffer.isView(value)) {
+      const buffer = structuredClone(value.buffer, seen);
+      const clone = value instanceof DataView
+        ? new DataView(buffer, value.byteOffset, value.byteLength)
+        : new value.constructor(buffer, value.byteOffset, value.length);
+      seen.set(value, clone);
+      return clone;
+    }
     const clone = Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value) || Object.prototype);
     seen.set(value, clone);
     for (const key of Object.keys(value)) clone[key] = structuredClone(value[key], seen);
@@ -1453,6 +1478,67 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(invoked, JsValue::String(value) if value == "hello atomic"));
+    }
+
+    #[tokio::test]
+    async fn quickjs_structured_clone_handles_built_in_containers() {
+        let runtime = QuickJsRuntime::with_defaults();
+        let value = runtime
+            .invoke_module_graph(
+                graph(
+                    r#"export function render() {
+                      const sharedBuffer = new ArrayBuffer(8);
+                      const first = new Uint8Array(sharedBuffer, 2, 2);
+                      const second = new Uint8Array(sharedBuffer, 2, 2);
+                      first[0] = 9;
+                      const data = new DataView(sharedBuffer, 2, 2);
+                      data.setUint8(1, 8);
+                      const cyclic = {};
+                      cyclic.self = cyclic;
+                      const key = {key: true};
+                      const cloned = structuredClone({
+                        map: new Map([[key, cyclic]]),
+                        set: new Set([2]),
+                        first,
+                        second,
+                        data,
+                        expression: /x+final/gi,
+                        cyclic,
+                      });
+                      const clonedKey = cloned.map.keys().next().value;
+                      return {
+                        map: cloned.map instanceof Map && cloned.map.get(clonedKey) === cloned.cyclic,
+                        key: clonedKey.key === true && clonedKey !== key,
+                        set: cloned.set instanceof Set && cloned.set.has(2),
+                        first: cloned.first instanceof Uint8Array && cloned.first[0] === 9,
+                        data: cloned.data instanceof DataView && cloned.data.getUint8(1) === 8,
+                        shared: cloned.first.buffer === cloned.second.buffer && cloned.first.buffer !== sharedBuffer,
+                        expression: cloned.expression instanceof RegExp && cloned.expression.source === 'x+final' && cloned.expression.flags === 'gi',
+                        cyclic: cloned.cyclic.self === cloned.cyclic,
+                      };
+                    }"#,
+                ),
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let json = crate::js_value_to_json(&value).unwrap();
+        for key in [
+            "map",
+            "set",
+            "first",
+            "data",
+            "shared",
+            "expression",
+            "cyclic",
+        ] {
+            assert_eq!(json[key], true, "{key}: {json}");
+        }
     }
 
     #[tokio::test]
