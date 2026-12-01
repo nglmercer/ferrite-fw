@@ -660,12 +660,15 @@ def measure(args):
                 hmr_started = monotonic_ms()
                 main.write_text(main.read_text().replace("PERF_MARKER_INITIAL", marker))
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as probes:
-                    invalidation_future = probes.submit(invalidation_probe)
                     browser_future = probes.submit(browser_probe)
                     message = websocket.read_message(timeout=min(args.timeout, 10))
                     if "update" not in message and "full-reload" not in message:
                         raise RuntimeError(f"unexpected HMR change message: {message}")
                     metric(metrics, "dev.hmr_update_ms", round_ms(monotonic_ms() - hmr_started))
+                    # Probe post-notification availability only. Fetching before the
+                    # watcher notification would compile the edit artificially and
+                    # hide the real notification/browser latency.
+                    invalidation_future = probes.submit(invalidation_probe)
                     metric(metrics, "dev.hmr_invalidation_ms", invalidation_future.result())
                     metric(metrics, "dev.hmr_browser_update_ms", browser_future.result())
             finally:
