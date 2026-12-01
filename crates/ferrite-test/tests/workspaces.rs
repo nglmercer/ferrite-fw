@@ -34,7 +34,7 @@ async fn local_sources_build_render_and_update_without_reinstalling() {
         .await
         .unwrap();
     let adapter =
-        ferrite::create_dev_ssr_adapter(&server, &config, "<main><!--ssr-outlet--></main>")
+        ferrite::create_dev_ssr_adapter(&server, &config, Some("<main><!--ssr-outlet--></main>"))
             .await
             .unwrap();
     async fn render(adapter: &dyn SsrAdapter) -> String {

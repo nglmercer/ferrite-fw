@@ -42,6 +42,68 @@ async fn html(adapter: &dyn SsrAdapter, path: &str) -> String {
         .unwrap()
 }
 #[tokio::test]
+async fn dev_shells_load_configured_documents_and_revalidate_default_index() {
+    let custom = ferrite_test::TempProject::new(&[
+        (
+            "admin.html",
+            "<html><head><title>CUSTOM</title></head><body><!--ssr-outlet--></body></html>",
+        ),
+        (
+            "src/entry-server.js",
+            "export function render() { return '<h1>custom</h1>'; }",
+        ),
+    ]);
+    let mut custom_config = custom.resolve_config_mode("production");
+    custom_config.runtime.backend = "rquickjs".into();
+    custom_config.ssr.entry = Some("src/entry-server.js".into());
+    custom_config.ssr.shell = Some("admin.html".into());
+    let server = ferrite::DevServer::new_without_watcher(custom_config.clone(), vec![])
+        .await
+        .unwrap();
+    let adapter = ferrite::create_dev_ssr_adapter(&server, &custom_config, None)
+        .await
+        .unwrap();
+    let rendered = html(adapter.as_ref(), "/").await;
+    assert!(
+        rendered.contains("CUSTOM") && rendered.contains("<h1>custom</h1>"),
+        "{rendered}"
+    );
+    server.close();
+
+    let project = ferrite_test::TempProject::new(&[
+        (
+            "index.html",
+            "<html><head><title>BEFORE</title></head><body><!--ssr-outlet--></body></html>",
+        ),
+        (
+            "src/entry-server.js",
+            "export function render() { return '<h1>home</h1>'; }",
+        ),
+    ]);
+    let mut config = project.resolve_config_mode("production");
+    config.runtime.backend = "rquickjs".into();
+    config.ssr.entry = Some("src/entry-server.js".into());
+    let server = ferrite::DevServer::new_without_watcher(config.clone(), vec![])
+        .await
+        .unwrap();
+    let adapter = ferrite::create_dev_ssr_adapter(&server, &config, None)
+        .await
+        .unwrap();
+    assert!(html(adapter.as_ref(), "/").await.contains("BEFORE"));
+    std::fs::write(
+        project.root.join("index.html"),
+        "<html><head><title>AFTER</title></head><body><!--ssr-outlet--></body></html>",
+    )
+    .unwrap();
+    let rendered = html(adapter.as_ref(), "/").await;
+    assert!(
+        rendered.contains("AFTER") && !rendered.contains("BEFORE"),
+        "{rendered}"
+    );
+    server.close();
+}
+
+#[tokio::test]
 async fn selected_documents_isolate_css_revalidate_shells_and_prerender() {
     let p = fixture();
     let c = config(&p);
@@ -51,7 +113,7 @@ async fn selected_documents_isolate_css_revalidate_shells_and_prerender() {
     let adapter = ferrite::create_dev_ssr_adapter(
         &server,
         &c,
-        &std::fs::read_to_string(p.root.join("index.html")).unwrap(),
+        Some(&std::fs::read_to_string(p.root.join("index.html")).unwrap()),
     )
     .await
     .unwrap();
@@ -156,7 +218,7 @@ async fn nested_base_prefix_is_not_stripped_twice_for_ssr_route_selection() {
     let adapter = ferrite::create_dev_ssr_adapter(
         &server,
         &c,
-        &std::fs::read_to_string(p.root.join("index.html")).unwrap(),
+        Some(&std::fs::read_to_string(p.root.join("index.html")).unwrap()),
     )
     .await
     .unwrap();
@@ -513,7 +575,7 @@ async fn relative_base_documents_route_and_rewrite_assets_by_depth() {
     let dev_adapter = ferrite::create_dev_ssr_adapter(
         &server,
         &c,
-        &std::fs::read_to_string(p.root.join("index.html")).unwrap(),
+        Some(&std::fs::read_to_string(p.root.join("index.html")).unwrap()),
     )
     .await
     .unwrap();

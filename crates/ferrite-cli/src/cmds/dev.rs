@@ -49,7 +49,8 @@ pub(crate) async fn dev(
     }
     let server = ferrite::create_server(config).await?;
     let resolved = server.inner().config.clone();
-    let enable_ssr = should_enable_ssr(ssr, args.no_ssr, resolved.ssr.entry.is_some())?;
+    let discovered_entry = ferrite::config::resolve_js_server_entry(&resolved)?.is_some();
+    let enable_ssr = should_enable_ssr(ssr, args.no_ssr, discovered_entry)?;
     let ssr_mode = if enable_ssr {
         String::from("enabled (rquickjs entry-server)")
     } else {
@@ -62,8 +63,7 @@ pub(crate) async fn dev(
                 resolved.runtime.backend
             )));
         }
-        let shell = server.transform_index_html("/index.html").await?;
-        let adapter = js_ssr_adapter(&server, &resolved, &shell)
+        let adapter = js_ssr_adapter(&server, &resolved, None)
             .await
             .map_err(|note| {
                 ferrite::FerriteError::Other(format!("SSR initialization failed: {note}"))
@@ -149,7 +149,7 @@ pub(crate) fn spawn_key_handler(server: ferrite::DevServer, port: u16) {
 pub(crate) async fn js_ssr_adapter(
     server: &ferrite::DevServer,
     resolved: &ferrite::ResolvedConfig,
-    shell: &str,
+    shell: Option<&str>,
 ) -> Result<Arc<dyn ferrite::ssr::SsrAdapter>, String> {
     ferrite::create_dev_ssr_adapter(server, resolved, shell)
         .await
@@ -182,7 +182,7 @@ mod ssr_tests {
         let adapter = js_ssr_adapter(
             &server,
             &resolved,
-            "<html><head></head><body><!--ssr-outlet--></body></html>",
+            Some("<html><head></head><body><!--ssr-outlet--></body></html>"),
         )
         .await
         .unwrap();
@@ -271,7 +271,7 @@ mod ssr_tests {
         let server = ferrite::DevServer::new_without_watcher(resolved.clone(), Vec::new())
             .await
             .unwrap();
-        let adapter = js_ssr_adapter(&server, &resolved, "<!--ssr-outlet-->")
+        let adapter = js_ssr_adapter(&server, &resolved, Some("<!--ssr-outlet-->"))
             .await
             .unwrap();
         let response = adapter

@@ -1334,7 +1334,7 @@ async fn generated_vue_ssr_dev_graph_updates_and_recovers() {
         assert!(shell.contains("/@ferrite/client"));
         server
             .set_ssr_adapter(
-                ferrite::create_dev_ssr_adapter(&server, &config, &shell)
+                ferrite::create_dev_ssr_adapter(&server, &config, Some(&shell))
                     .await
                     .unwrap(),
             )
@@ -1516,7 +1516,7 @@ async fn generated_vue_dev_browser(kind: ferrite_e2e::BrowserKind, compiler_host
         let shell = server.transform_index_html("/index.html").await.unwrap();
         server
             .set_ssr_adapter(
-                ferrite::create_dev_ssr_adapter(&server, &config, &shell)
+                ferrite::create_dev_ssr_adapter(&server, &config, Some(&shell))
                     .await
                     .unwrap(),
             )
@@ -1867,7 +1867,7 @@ async fn generated_react_svelte_dev_graph_edits_and_recovers() {
             let shell = server.transform_index_html("/index.html").await.unwrap();
             server
                 .set_ssr_adapter(
-                    ferrite::create_dev_ssr_adapter(&server, &config, &shell)
+                    ferrite::create_dev_ssr_adapter(&server, &config, Some(&shell))
                         .await
                         .unwrap(),
                 )

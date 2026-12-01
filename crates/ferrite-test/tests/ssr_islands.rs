@@ -246,7 +246,7 @@ async fn matrix(kind: BrowserKind) {
     let shell = server.transform_index_html("/index.html").await.unwrap();
     server
         .set_ssr_adapter(
-            ferrite::create_dev_ssr_adapter(&server, &config, &shell)
+            ferrite::create_dev_ssr_adapter(&server, &config, Some(&shell))
                 .await
                 .unwrap(),
         )
