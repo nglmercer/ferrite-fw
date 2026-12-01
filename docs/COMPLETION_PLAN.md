@@ -94,7 +94,7 @@ identify inputs, not a signed SDK source snapshot or final binary.
 - [x] Existing browser fixtures for hydration, watched edits, syntax/style recovery and `/app/`.
 - [ ] Slots, async components, directives, scoped/module styles, imported types and map diagnostics matrix.
 - [ ] Granular HMR behavior and explicit state/reset contracts.
-- [ ] Production dynamic style/preload tracking and no development code leakage.
+- [x] Production dynamic style/preload tracking and no development code leakage.
 - [x] Generated standalone framework binaries with pre-JS HTML and real Chromium/Firefox hydration on Linux.
 - [ ] Run clean-directory acceptance on every advertised platform before promotion.
 
