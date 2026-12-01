@@ -15,11 +15,11 @@ sequenced product roadmap for a self-contained Rust-only Vite alternative is in
 |---|---|---|
 | Vanilla JS/TS client | Experimental | Full clean-directory platform/release matrix |
 | React 19.2.0 JS/TS client | Experimental | Complete Refresh/component/hook matrix |
-| Vue 3.5.22 JS/TS client | Experimental, explicit Node compiler | Granular HMR and wider component coverage |
-| Vue 3.5.22 JS/TS SSR | Experimental, Node compiler + napi-vm runtime | Broader streaming/version/platform acceptance |
-| Svelte 5.39.6 client | Experimental, explicit Node compiler | Wider runes/component/HMR coverage |
-| Svelte 5.39.6 JS/TS SSR | Experimental, Node compiler + napi-vm runtime | Wider component/state and cross-platform release matrix |
-| React 19.2.0 JS/TS SSR | Experimental, native compiler + napi-vm | Wider HMR/component and cross-platform release matrix |
+| Vue 3.5.22 JS/TS client | Experimental, official embedded compiler | Granular HMR and wider component coverage |
+| Vue 3.5.22 JS/TS SSR | Experimental, official embedded compiler + rquickjs runtime | Broader streaming/version/platform acceptance |
+| Svelte 5.39.6 client | Experimental, official embedded compiler | Wider runes/component/HMR coverage |
+| Svelte 5.39.6 JS/TS SSR | Experimental, official embedded compiler + rquickjs runtime | Wider component/state and cross-platform release matrix |
+| React 19.2.0 JS/TS SSR | Experimental, native compiler + rquickjs | Wider HMR/component and cross-platform release matrix |
 | Preact/Solid/Qwik | Adapter unavailable | Explicit ownership/delegation and independent adapter acceptance |
 
 The registry's `tested_versions` remains empty until a complete declared
@@ -37,7 +37,7 @@ application profile passes. Compiler-only evidence belongs in compiler profiles.
 
 ## 2. Runtime compatibility and lifecycle
 
-- [x] Pin the current separate napi-vm core and explicit timer host, avoiding the Node binding facade.
+- [x] Replace the napi-vm core with the embedded rquickjs runtime and explicit timer/web host.
 - [x] Regress the Svelte `for (name in attrs)` syntax and named-function self-reference.
 - [x] Carry one request deadline across runtime queueing and guest execution.
 - [x] Cancel active guest execution when the awaiting future is dropped.
@@ -190,7 +190,7 @@ host build.
 
 ```toml
 [runtime]
-backend = "napi-vm"
+backend = "rquickjs"
 request_timeout_ms = 5000
 shutdown_timeout_ms = 1000
 queue_capacity = 64
@@ -200,7 +200,7 @@ max_request_bytes = 8388608
 A zero request timeout disables the wall-clock deadline; zero shutdown timeout
 selects a 1000 ms last-owner wait. Queue and payload defaults are unchanged.
 The runtime's deadline starts at runtime admission, not at the initial HTTP arrival.
-`NapiVmRuntime::shutdown()` cancels the active request and permanently stops the
+`QuickJsRuntime::shutdown()` stops admission of new work and permanently stops the
 shared runtime; ordinary future cancellation leaves subsequent SSR requests usable.
 
 ## Static generation
@@ -238,11 +238,9 @@ The same matcher is used in dev, preview and generated SSR standalone servers.
 
 Syntax preflight caches exact source text and parse errors under the pinned
 engine revision. Its LRU is bounded to 256 entries and 8 MiB, survives guest
-resets, and retains no parsed AST or guest state. On this Linux debug build,
-20 checks of a 91,780-byte / 2,000-function module measured 858 ms uncached
-versus 7.24 ms cached. Reproduce with `cargo test -p ferrite-runtime --features
-napi-vm parser_preflight_cold_and_cached_measurement -- --ignored --nocapture`.
-This measures preflight only, not total SSR throughput.
+resets, and retains no parsed AST or guest state. The historical napi-vm
+measurement is retained only as migration evidence; current runtime performance
+coverage is in the `performance` acceptance profile.
 
 React JS/TS SSR now uses the public `react-dom/server.edge` synchronous renderer
 and `hydrateRoot`. Its generated-source production test passes in both browsers,
@@ -278,9 +276,9 @@ complete unused URL-asset elimination.
 
 The side_effects integration target checks local and npm graphs with scope
 hoisting and tree shaking independently enabled/disabled. It executes emitted
-SSR graphs through napi-vm and verifies effect counts, lazy evaluation and
+SSR graphs through rquickjs and verifies effect counts, lazy evaluation and
 namespace values, rather than inferring correctness from chunk names alone.
-Run `cargo test -p ferrite-test --features napi-vm --test side_effects`.
+Run `cargo test -p ferrite-test --features rquickjs --test side_effects`.
 
 ## Checked package maps
 
