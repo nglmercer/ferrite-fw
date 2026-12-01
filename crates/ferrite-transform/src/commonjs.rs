@@ -11,6 +11,7 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
+use oxc_syntax::scope::ScopeFlags;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CJS_FACTORY_QUERY: &str = "ferrite-cjs-factory";
@@ -370,11 +371,27 @@ pub fn commonjs_factory_id(id: &str) -> String {
 
 struct AwaitFinder {
     found: bool,
+    function_depth: usize,
 }
 
 impl<'a> Visit<'a> for AwaitFinder {
-    fn visit_await_expression(&mut self, _expression: &AwaitExpression<'a>) {
-        self.found = true;
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        self.function_depth += 1;
+        walk::walk_function(self, function, flags);
+        self.function_depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(&mut self, function: &ArrowFunctionExpression<'a>) {
+        self.function_depth += 1;
+        walk::walk_arrow_function_expression(self, function);
+        self.function_depth -= 1;
+    }
+
+    fn visit_await_expression(&mut self, expression: &AwaitExpression<'a>) {
+        if self.function_depth == 0 {
+            self.found = true;
+        }
+        walk::walk_await_expression(self, expression);
     }
 }
 
@@ -429,7 +446,7 @@ pub fn commonjs_factory(
     let cache_key = serde_json::to_string(&cache_id)?;
     let file = serde_json::to_string(file_path)?;
     let dir = serde_json::to_string(file_path.rsplit_once('/').map_or("/", |(dir, _)| dir))?;
-    prefix.push_str(&format!("var __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nvar __ferrite_owner_key = Symbol.for('ferrite-cjs-owner');\nvar __ferrite_owner = {{}};\nvar __ferrite_local;\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_public = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_public && __ferrite_public[__ferrite_owner_key] === __ferrite_owner) return __ferrite_public.exports;\nif (__ferrite_local) {{\nif (!__ferrite_public) __ferrite_local = undefined;\nelse return __ferrite_local.exports;\n}}\nvar module = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nObject.defineProperty(module, __ferrite_owner_key, {{ value: __ferrite_owner }});\n__ferrite_local = module;\n__ferrite_cache[__ferrite_cache_key] = module;\nfunction require(specifier) {{ switch (specifier) {{\n{cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nrequire.resolve = function(specifier) {{ switch (specifier) {{\n{resolve_cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }};\nrequire.cache = __ferrite_cache;\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
+    prefix.push_str(&format!("var __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nvar __ferrite_owner_key = Symbol.for('ferrite-cjs-owner');\nvar __ferrite_owner = {{}};\nvar __ferrite_local;\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_public = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_public && __ferrite_public[__ferrite_owner_key] === __ferrite_owner) return __ferrite_public.exports;\nif (__ferrite_public && !__ferrite_public[__ferrite_owner_key]) return __ferrite_public.exports;\nif (__ferrite_local) {{\nif (!__ferrite_public) __ferrite_local = undefined;\nelse return __ferrite_local.exports;\n}}\nvar module = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nObject.defineProperty(module, __ferrite_owner_key, {{ value: __ferrite_owner }});\n__ferrite_local = module;\n__ferrite_cache[__ferrite_cache_key] = module;\nfunction require(specifier) {{ switch (specifier) {{\n{cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }}\nrequire.resolve = function(specifier) {{ switch (specifier) {{\n{resolve_cases}{resolution_error_cases}}}\nvar error = new Error('Cannot find module ' + specifier + ' required by ' + {file}); error.code = 'MODULE_NOT_FOUND'; throw error; }};\nrequire.cache = __ferrite_cache;\nmodule.require = require;\ntry {{ (function(module, exports, require, __filename, __dirname) {{\n"));
     let suffix = format!("\n}}).call(module.exports, module, module.exports, require, {file}, {dir});\nmodule.loaded = true; return module.exports;\n}} catch (error) {{ if (__ferrite_cache[__ferrite_cache_key] === module) delete __ferrite_cache[__ferrite_cache_key]; if (__ferrite_local === module) __ferrite_local = undefined; throw error; }}\n}}\n");
     let start = if code.starts_with("#!") {
         code.find('\n').unwrap_or(code.len())
@@ -529,7 +546,10 @@ pub fn commonjs_json_factory(
             message: "require(JSON) cannot wrap a declaration".into(),
         });
     };
-    let mut await_finder = AwaitFinder { found: false };
+    let mut await_finder = AwaitFinder {
+        found: false,
+        function_depth: 0,
+    };
     await_finder.visit_expression(expression);
     if await_finder.found {
         return Err(FerriteError::Transform {
@@ -551,7 +571,7 @@ pub fn commonjs_json_factory(
             (
                 span.end as usize,
                 code.len(),
-                format!(");\nvar __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nvar __ferrite_owner_key = Symbol.for('ferrite-cjs-owner');\nvar __ferrite_owner = {{}};\nvar __ferrite_local;\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_public = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_public && __ferrite_public[__ferrite_owner_key] === __ferrite_owner) return __ferrite_public.exports;\nif (__ferrite_local) {{\nif (!__ferrite_public) __ferrite_local = undefined;\nelse return __ferrite_local.exports;\n}}\nvar module = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nObject.defineProperty(module, __ferrite_owner_key, {{ value: __ferrite_owner }});\n__ferrite_local = module;\n__ferrite_cache[__ferrite_cache_key] = module;\ntry {{\nmodule.exports = __ferrite_json_factory();\nmodule.loaded = true;\nreturn module.exports;\n}} catch (error) {{ if (__ferrite_cache[__ferrite_cache_key] === module) delete __ferrite_cache[__ferrite_cache_key]; if (__ferrite_local === module) __ferrite_local = undefined; throw error; }}\n}}\n"),
+                format!(");\nvar __ferrite_cache = globalThis.__ferrite_cjs_cache__ || (globalThis.__ferrite_cjs_cache__ = Object.create(null));\nvar __ferrite_cache_key = {cache_key};\nvar __ferrite_owner_key = Symbol.for('ferrite-cjs-owner');\nvar __ferrite_owner = {{}};\nvar __ferrite_local;\nexport function {CJS_REQUIRE_EXPORT}() {{\nvar __ferrite_public = __ferrite_cache[__ferrite_cache_key];\nif (__ferrite_public && __ferrite_public[__ferrite_owner_key] === __ferrite_owner) return __ferrite_public.exports;\nif (__ferrite_public && !__ferrite_public[__ferrite_owner_key]) return __ferrite_public.exports;\nif (__ferrite_local) {{\nif (!__ferrite_public) __ferrite_local = undefined;\nelse return __ferrite_local.exports;\n}}\nvar module = {{ exports: {{ }}, id: {file}, filename: {file}, loaded: false }};\nObject.defineProperty(module, __ferrite_owner_key, {{ value: __ferrite_owner }});\n__ferrite_local = module;\n__ferrite_cache[__ferrite_cache_key] = module;\ntry {{\nmodule.exports = __ferrite_json_factory();\nmodule.loaded = true;\nreturn module.exports;\n}} catch (error) {{ if (__ferrite_cache[__ferrite_cache_key] === module) delete __ferrite_cache[__ferrite_cache_key]; if (__ferrite_local === module) __ferrite_local = undefined; throw error; }}\n}}\n"),
             ),
         ],
         sourcemap,
@@ -571,6 +591,16 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("asynchronous"), "{error}");
+    }
+
+    #[test]
+    fn allows_deferred_await_inside_json_callbacks() {
+        commonjs_json_factory(
+            "/x.json?ferrite-cjs-factory",
+            "export default { callback: async () => await Promise.resolve(1) };",
+            false,
+        )
+        .unwrap();
     }
     #[test]
     fn analyzes_ast_and_scope_instead_of_strings() {
