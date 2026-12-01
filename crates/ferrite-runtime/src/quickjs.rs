@@ -836,7 +836,11 @@ if (typeof TextEncoder === 'undefined') {
           if (next >= 0xdc00 && next <= 0xdfff) {
             code = 0x10000 + ((code - 0xd800) << 10) + next - 0xdc00;
             index++;
+          } else {
+            code = 0xfffd;
           }
+        } else if (code >= 0xd800 && code <= 0xdfff) {
+          code = 0xfffd;
         }
         if (code < 0x80) bytes.push(code);
         else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63));
@@ -846,39 +850,107 @@ if (typeof TextEncoder === 'undefined') {
       return new Uint8Array(bytes);
     }
     encodeInto(input, destination) {
-      const bytes = this.encode(input);
-      const length = Math.min(bytes.length, destination.length);
-      destination.set(bytes.subarray(0, length));
-      return { read: length, written: length };
+      input = input === undefined ? '' : String(input);
+      if (!(destination instanceof Uint8Array)) throw new TypeError('encodeInto destination must be a Uint8Array');
+      let read = 0;
+      let written = 0;
+      while (read < input.length) {
+        let code = input.charCodeAt(read);
+        let units = 1;
+        if (code >= 0xd800 && code <= 0xdbff && read + 1 < input.length) {
+          const next = input.charCodeAt(read + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            code = 0x10000 + ((code - 0xd800) << 10) + next - 0xdc00;
+            units = 2;
+          } else {
+            code = 0xfffd;
+          }
+        } else if (code >= 0xd800 && code <= 0xdfff) {
+          code = 0xfffd;
+        }
+        const bytes = [];
+        if (code < 0x80) bytes.push(code);
+        else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63));
+        else if (code < 0x10000) bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+        else bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 63), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+        if (written + bytes.length > destination.length) break;
+        for (const byte of bytes) destination[written++] = byte;
+        read += units;
+      }
+      return { read, written };
     }
   }
   globalThis.TextEncoder = FerriteTextEncoder;
 }
 if (typeof TextDecoder === 'undefined') {
   class FerriteTextDecoder {
-    decode(input) {
+    constructor(label = 'utf-8', options = {}) {
+      const normalized = String(label).toLowerCase().trim();
+      if (!['utf-8', 'utf8', 'unicode-1-1-utf-8'].includes(normalized)) throw new RangeError('unsupported text encoding');
+      this.fatal = !!(options && options.fatal);
+      this.ignoreBOM = !!(options && options.ignoreBOM);
+    }
+    decode(input, options = {}) {
+      if (options && options.stream) throw new TypeError('streaming TextDecoder is unsupported');
       if (input === undefined) return '';
       const bytes = ArrayBuffer.isView(input)
         ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
         : new Uint8Array(input);
       let output = '';
-      for (let index = 0; index < bytes.length;) {
-        const first = bytes[index++];
-        let code = 0, needed = 0;
-        if (first < 0x80) code = first;
-        else if (first >= 0xc2 && first < 0xe0) { code = first & 31; needed = 1; }
-        else if (first >= 0xe0 && first < 0xf0) { code = first & 15; needed = 2; }
-        else if (first >= 0xf0 && first < 0xf5) { code = first & 7; needed = 3; }
-        else { output += '\ufffd'; continue; }
-        let valid = index + needed <= bytes.length;
-        for (let part = 0; valid && part < needed; part++) {
-          const next = bytes[index + part];
-          valid = (next & 0xc0) === 0x80;
-          code = (code << 6) | (next & 63);
+      let index = 0;
+      if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) index = 3;
+      const replacement = () => {
+        if (this.fatal) throw new TypeError('invalid utf-8 input');
+        output += '\ufffd';
+      };
+      while (index < bytes.length) {
+        const first = bytes[index];
+        if (first < 0x80) {
+          output += String.fromCharCode(first);
+          index++;
+          continue;
         }
-        if (!valid) { output += '\ufffd'; continue; }
-        index += needed;
-        output += String.fromCodePoint(code);
+        let needed = 0;
+        let code = 0;
+        if (first >= 0xc2 && first <= 0xdf) {
+          needed = 1; code = first & 31;
+        } else if (first >= 0xe0 && first <= 0xef) {
+          needed = 2; code = first & 15;
+        } else if (first >= 0xf0 && first <= 0xf4) {
+          needed = 3; code = first & 7;
+        } else {
+          replacement();
+          index++;
+          continue;
+        }
+        let continuationCount = 0;
+        while (continuationCount < needed
+          && index + continuationCount + 1 < bytes.length
+          && (bytes[index + continuationCount + 1] & 0xc0) === 0x80) {
+          continuationCount++;
+        }
+        if (continuationCount > 0) {
+          const second = bytes[index + 1];
+          const validSecond =
+            (first !== 0xe0 || second >= 0xa0)
+            && (first !== 0xed || second < 0xa0)
+            && (first !== 0xf0 || second >= 0x90)
+            && (first !== 0xf4 || second <= 0x8f);
+          if (!validSecond) {
+            replacement();
+            index++;
+            continue;
+          }
+        }
+        if (continuationCount < needed) {
+          replacement();
+          index += continuationCount + 1;
+          continue;
+        }
+        let value = code;
+        for (let part = 1; part <= needed; part++) value = (value << 6) | (bytes[index + part] & 63);
+        output += String.fromCodePoint(value);
+        index += needed + 1;
       }
       return output;
     }
@@ -889,9 +961,34 @@ if (typeof structuredClone === 'undefined') {
   globalThis.structuredClone = function structuredClone(value, seen = new Map()) {
     if (value === null || typeof value !== 'object') return value;
     if (seen.has(value)) return seen.get(value);
-    if (value instanceof Date) return new Date(value.getTime());
-    if (ArrayBuffer.isView(value)) return new value.constructor(value);
-    if (value instanceof ArrayBuffer) return value.slice(0);
+    if (value instanceof Date) { const clone = new Date(value.getTime()); seen.set(value, clone); return clone; }
+    if (value instanceof RegExp) {
+      const clone = new RegExp(value.source, value.flags);
+      clone.lastIndex = value.lastIndex;
+      seen.set(value, clone);
+      return clone;
+    }
+    if (value instanceof Map) {
+      const clone = new Map();
+      seen.set(value, clone);
+      for (const [key, entry] of value.entries()) clone.set(structuredClone(key, seen), structuredClone(entry, seen));
+      return clone;
+    }
+    if (value instanceof Set) {
+      const clone = new Set();
+      seen.set(value, clone);
+      for (const entry of value.values()) clone.add(structuredClone(entry, seen));
+      return clone;
+    }
+    if (value instanceof ArrayBuffer) { const clone = value.slice(0); seen.set(value, clone); return clone; }
+    if (ArrayBuffer.isView(value)) {
+      const buffer = structuredClone(value.buffer, seen);
+      const clone = value instanceof DataView
+        ? new DataView(buffer, value.byteOffset, value.byteLength)
+        : new value.constructor(buffer, value.byteOffset, value.length);
+      seen.set(value, clone);
+      return clone;
+    }
     const clone = Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value) || Object.prototype);
     seen.set(value, clone);
     for (const key of Object.keys(value)) clone[key] = structuredClone(value[key], seen);
@@ -1384,6 +1481,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quickjs_structured_clone_handles_built_in_containers() {
+        let runtime = QuickJsRuntime::with_defaults();
+        let value = runtime
+            .invoke_module_graph(
+                graph(
+                    r#"export function render() {
+                      const sharedBuffer = new ArrayBuffer(8);
+                      const first = new Uint8Array(sharedBuffer, 2, 2);
+                      const second = new Uint8Array(sharedBuffer, 2, 2);
+                      first[0] = 9;
+                      const data = new DataView(sharedBuffer, 2, 2);
+                      data.setUint8(1, 8);
+                      const cyclic = {};
+                      cyclic.self = cyclic;
+                      const key = {key: true};
+                      const cloned = structuredClone({
+                        map: new Map([[key, cyclic]]),
+                        set: new Set([2]),
+                        first,
+                        second,
+                        data,
+                        expression: /x+final/gi,
+                        cyclic,
+                      });
+                      const clonedKey = cloned.map.keys().next().value;
+                      return {
+                        map: cloned.map instanceof Map && cloned.map.get(clonedKey) === cloned.cyclic,
+                        key: clonedKey.key === true && clonedKey !== key,
+                        set: cloned.set instanceof Set && cloned.set.has(2),
+                        first: cloned.first instanceof Uint8Array && cloned.first[0] === 9,
+                        data: cloned.data instanceof DataView && cloned.data.getUint8(1) === 8,
+                        shared: cloned.first.buffer === cloned.second.buffer && cloned.first.buffer !== sharedBuffer,
+                        expression: cloned.expression instanceof RegExp && cloned.expression.source === 'x+final' && cloned.expression.flags === 'gi',
+                        cyclic: cloned.cyclic.self === cloned.cyclic,
+                      };
+                    }"#,
+                ),
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let json = crate::js_value_to_json(&value).unwrap();
+        for key in [
+            "map",
+            "set",
+            "first",
+            "data",
+            "shared",
+            "expression",
+            "cyclic",
+        ] {
+            assert_eq!(json[key], true, "{key}: {json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quickjs_text_codecs_follow_web_encoding_semantics() {
+        let runtime = QuickJsRuntime::with_defaults();
+        let graph = graph(
+            r#"export function render() {
+              const encoder = new TextEncoder();
+              const euro = Array.from(encoder.encode('€'));
+              const lone = Array.from(encoder.encode('\ud800'));
+              const astral = Array.from(encoder.encode('💩'));
+              const destination = new Uint8Array(3);
+              const fit = encoder.encodeInto('éabc', destination);
+              const short = encoder.encodeInto('é', new Uint8Array(1));
+              const decoded = new TextDecoder().decode(encoder.encode('héllo 💩'));
+              const bom = new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 65]));
+              const keptBom = new TextDecoder('utf-8', {ignoreBOM: true}).decode(new Uint8Array([0xef, 0xbb, 0xbf, 65]));
+              const invalid = new TextDecoder().decode(new Uint8Array([0xed, 0xa0, 0x80]));
+              const truncated = new TextDecoder().decode(new Uint8Array([0xe2, 0x82]));
+              const interrupted = new TextDecoder().decode(new Uint8Array([0xe2, 0x82, 65]));
+              let fatal = false;
+              try { new TextDecoder('utf-8', {fatal: true}).decode(new Uint8Array([0xff])); }
+              catch (error) { fatal = error instanceof TypeError; }
+              return {
+                euro, lone, astral, fitRead: fit.read, fitWritten: fit.written,
+                shortRead: short.read, shortWritten: short.written,
+                decoded, bom, keptBomLength: keptBom.length, keptBomCode: keptBom.charCodeAt(0),
+                invalidLength: invalid.length, invalidCode: invalid.charCodeAt(0),
+                truncated, interrupted, fatal
+              };
+            }"#,
+        );
+        let value = runtime
+            .invoke_module_graph(
+                graph,
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let json = crate::js_value_to_json(&value).unwrap();
+        assert_eq!(json["euro"], serde_json::json!([226.0, 130.0, 172.0]));
+        assert_eq!(json["lone"], serde_json::json!([239.0, 191.0, 189.0]));
+        assert_eq!(
+            json["astral"],
+            serde_json::json!([240.0, 159.0, 146.0, 169.0])
+        );
+        assert_eq!(json["fitRead"], 2.0);
+        assert_eq!(json["fitWritten"], 3.0);
+        assert_eq!(json["shortRead"], 0.0);
+        assert_eq!(json["shortWritten"], 0.0);
+        assert_eq!(json["decoded"], "héllo 💩");
+        assert_eq!(json["bom"], "A");
+        assert_eq!(json["keptBomLength"], 2.0);
+        assert_eq!(json["keptBomCode"], 65279.0);
+        assert_eq!(json["invalidLength"], 3.0);
+        assert_eq!(json["invalidCode"], 65533.0);
+        assert_eq!(json["truncated"], "�");
+        assert_eq!(json["interrupted"], "�A");
+        assert_eq!(json["fatal"], true);
+    }
+
+    #[tokio::test]
     async fn quickjs_settles_promises_and_supports_many_args() {
         let runtime = QuickJsRuntime::with_defaults();
         let graph = graph(
@@ -1467,6 +1689,120 @@ mod tests {
             .unwrap()
             .concat();
         assert_eq!(body, b"<h1>/stream</h1>");
+    }
+
+    #[tokio::test]
+    async fn quickjs_stream_supports_async_iteration_and_cancel() {
+        use futures::StreamExt;
+        let runtime = QuickJsRuntime::with_defaults();
+        let response = runtime
+            .invoke_module_graph_stream(
+                graph(
+                    r#"export async function render() {
+                      const iterated = new ReadableStream({
+                        start(controller) {
+                          controller.enqueue('a');
+                          controller.enqueue('b');
+                          controller.close();
+                        }
+                      });
+                      let collected = '';
+                      for await (const chunk of iterated) collected += chunk;
+                      let cancelled = 'no';
+                      const cancellable = new ReadableStream({
+                        start(controller) { controller.enqueue('ignored'); },
+                        cancel(reason) { cancelled = reason; }
+                      });
+                      await cancellable.cancel('stopped');
+                      return new ReadableStream({
+                        start(controller) {
+                          controller.enqueue(collected + ':' + cancelled);
+                          controller.close();
+                        }
+                      });
+                    }"#,
+                ),
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let chunks = response.body.collect::<Vec<_>>().await;
+        let body = chunks
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap()
+            .concat();
+        assert_eq!(body, b"ab:stopped");
+    }
+
+    #[tokio::test]
+    async fn quickjs_stream_cancel_handles_early_exit_and_terminal_state() {
+        use futures::StreamExt;
+        let runtime = QuickJsRuntime::with_defaults();
+        let response = runtime
+            .invoke_module_graph_stream(
+                graph(
+                    r#"export async function render() {
+                      let earlyCancel = 'none';
+                      const looping = new ReadableStream({
+                        pull(controller) { controller.enqueue('x'); },
+                        cancel() { earlyCancel = 'called'; }
+                      });
+                      for await (const chunk of looping) break;
+
+                      const late = new ReadableStream({
+                        start(controller) {
+                          setTimeout(() => {
+                            controller.enqueue('late');
+                            controller.close();
+                          }, 0);
+                        }
+                      });
+                      await late.cancel('early');
+                      const lateRead = await late.getReader().read();
+
+                      let cancelCount = 0;
+                      const twice = new ReadableStream({cancel() { cancelCount++; }});
+                      await twice.cancel('one');
+                      await twice.cancel('two');
+
+                      const failed = new ReadableStream({
+                        start(controller) { controller.error(new Error('boom')); }
+                      });
+                      await new Promise(resolve => setTimeout(resolve, 0));
+                      let failureCancel = 'none';
+                      try { await failed.cancel(); }
+                      catch (error) { failureCancel = error.message; }
+
+                      return new ReadableStream({
+                        start(controller) {
+                          controller.enqueue([earlyCancel, String(lateRead.done), String(cancelCount), failureCancel].join(':'));
+                          controller.close();
+                        }
+                      });
+                    }"#,
+                ),
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let chunks = response.body.collect::<Vec<_>>().await;
+        let body = chunks
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap()
+            .concat();
+        assert_eq!(body, b"called:true:1:boom");
     }
 
     #[tokio::test]
