@@ -107,6 +107,23 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_require_candidates_bound_self_expanding_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let resolver = Resolver::new(
+            temp.path().to_path_buf(),
+            &ResolveConfig {
+                alias: [("pkg".to_string(), "pkg/compat".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        assert!(resolver
+            .unresolved_package_candidates("pkg", &ModuleId::new("/src/importer.js"))
+            .is_empty());
+    }
+
+    #[test]
     fn unresolved_require_candidates_follow_package_aliases() {
         let temp = tempfile::tempdir().unwrap();
         let package = temp.path().join("node_modules/actual-pkg");

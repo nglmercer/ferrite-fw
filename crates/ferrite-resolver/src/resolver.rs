@@ -292,10 +292,12 @@ impl Resolver {
         let (specifier, _) = split_query(specifier);
         let mut specifier = specifier.to_string();
         let mut seen = std::collections::HashSet::new();
+        let mut redirects = 0;
         while let Some(mapped) = self.apply_alias(&specifier) {
-            if !seen.insert(specifier.clone()) {
+            if redirects == 64 || !seen.insert(specifier.clone()) {
                 return Vec::new();
             }
+            redirects += 1;
             specifier = mapped;
         }
         if specifier.starts_with("./")
