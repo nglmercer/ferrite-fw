@@ -1741,6 +1741,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quickjs_stream_cancel_handles_early_exit_and_terminal_state() {
+        use futures::StreamExt;
+        let runtime = QuickJsRuntime::with_defaults();
+        let response = runtime
+            .invoke_module_graph_stream(
+                graph(
+                    r#"export async function render() {
+                      let earlyCancel = 'none';
+                      const looping = new ReadableStream({
+                        pull(controller) { controller.enqueue('x'); },
+                        cancel() { earlyCancel = 'called'; }
+                      });
+                      for await (const chunk of looping) break;
+
+                      const late = new ReadableStream({
+                        start(controller) {
+                          setTimeout(() => {
+                            controller.enqueue('late');
+                            controller.close();
+                          }, 0);
+                        }
+                      });
+                      await late.cancel('early');
+                      const lateRead = await late.getReader().read();
+
+                      let cancelCount = 0;
+                      const twice = new ReadableStream({cancel() { cancelCount++; }});
+                      await twice.cancel('one');
+                      await twice.cancel('two');
+
+                      const failed = new ReadableStream({
+                        start(controller) { controller.error(new Error('boom')); }
+                      });
+                      await new Promise(resolve => setTimeout(resolve, 0));
+                      let failureCancel = 'none';
+                      try { await failed.cancel(); }
+                      catch (error) { failureCancel = error.message; }
+
+                      return new ReadableStream({
+                        start(controller) {
+                          controller.enqueue([earlyCancel, String(lateRead.done), String(cancelCount), failureCancel].join(':'));
+                          controller.close();
+                        }
+                      });
+                    }"#,
+                ),
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let chunks = response.body.collect::<Vec<_>>().await;
+        let body = chunks
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap()
+            .concat();
+        assert_eq!(body, b"called:true:1:boom");
+    }
+
+    #[tokio::test]
     async fn quickjs_stream_fast_producer_is_not_aborted_by_queue_bound() {
         use futures::StreamExt;
         let runtime = QuickJsRuntime::with_defaults();

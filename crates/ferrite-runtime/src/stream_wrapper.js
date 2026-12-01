@@ -11,26 +11,56 @@ if (typeof globalThis.ReadableStream === 'undefined') {
       this.queue = [];
       this.queuedBytes = 0;
       this.ended = false;
+      this.cancelled = false;
       this.failure = null;
       this.locked = false;
       this.pending = null;
       this.pulling = false;
       const mark = strategy.highWaterMark === undefined ? (source.type === 'bytes' ? 0 : 1) : strategy.highWaterMark;
       if (!Number.isFinite(mark) || mark < 0 || mark > 1048576) throw new RangeError('invalid stream highWaterMark');
+      this.cancelState = async reason => {
+        if (state.failure) throw state.failure;
+        if (state.cancelled || state.ended) return;
+        state.cancelled = true;
+        state.queue = [];
+        state.queuedBytes = 0;
+        if (state.pending) {
+          const pending = state.pending;
+          state.pending = null;
+          pending.resolve({done: true});
+        }
+        if (source.cancel) await source.cancel(reason);
+      };
       this.controller = {
-        get desiredSize() { return state.failure ? null : state.ended ? 0 : mark - (source.type === 'bytes' ? state.queuedBytes : state.queue.length); },
+        get desiredSize() {
+          if (state.failure) return null;
+          if (state.ended || state.cancelled) return 0;
+          return mark - (source.type === 'bytes' ? state.queuedBytes : state.queue.length);
+        },
         enqueue(value) {
+          if (state.cancelled) return;
           if (state.ended || state.failure) throw new TypeError('stream is closed');
           const size = typeof value === 'string' ? value.length * 4 : value.byteLength === undefined ? value.length : value.byteLength;
           if (!Number.isFinite(size) || size < 0) throw new RangeError('invalid stream chunk size');
           if (state.pending) { const pending = state.pending; state.pending = null; pending.resolve({done:false,value}); }
           else { state.queue.push({value,size}); state.queuedBytes += size; }
         },
-        close() { if (state.ended || state.failure) throw new TypeError('stream is closed'); state.ended = true; if (state.pending) { const pending = state.pending; state.pending = null; pending.resolve({done:true}); } },
-        error(error) { if (state.failure) return; state.failure = error || new Error('stream failed'); state.queue = []; state.queuedBytes = 0; if (state.pending) { const pending = state.pending; state.pending = null; pending.reject(state.failure); } }
+        close() {
+          if (state.cancelled) return;
+          if (state.ended || state.failure) throw new TypeError('stream is closed');
+          state.ended = true;
+          if (state.pending) { const pending = state.pending; state.pending = null; pending.resolve({done:true}); }
+        },
+        error(error) {
+          if (state.cancelled || state.failure) return;
+          state.failure = error || new Error('stream failed');
+          state.queue = [];
+          state.queuedBytes = 0;
+          if (state.pending) { const pending = state.pending; state.pending = null; pending.reject(state.failure); }
+        }
       };
       this.pump = () => {
-        if (!state.pending || state.pulling || state.ended || state.failure || !source.pull) return;
+        if (!state.pending || state.pulling || state.ended || state.cancelled || state.failure || !source.pull) return;
         state.pulling = true;
         Promise.resolve().then(() => source.pull(state.controller)).then(() => {state.pulling=false;state.pump();}, error => {state.pulling=false;state.controller.error(error);});
       };
@@ -47,34 +77,42 @@ if (typeof globalThis.ReadableStream === 'undefined') {
           if (released) throw new TypeError('reader lock released');
           if (state.failure) throw state.failure;
           if (state.queue.length) { const item = state.queue.shift(); state.queuedBytes -= item.size; return {done:false,value:item.value}; }
-          if (state.ended) return {done:true};
+          if (state.ended || state.cancelled) return {done:true};
           if (state.pending) throw new TypeError('concurrent stream reads are unsupported');
           return new Promise((resolve,reject) => {
             state.pending = {resolve,reject};
             state.started.then(() => state.pump());
           });
         },
-        async cancel(reason) { if (released) throw new TypeError('reader lock released'); state.queue=[]; state.queuedBytes=0; if (!state.ended && !state.failure) state.controller.close(); if (state.source.cancel) await state.source.cancel(reason); },
+        async cancel(reason) {
+          if (released) throw new TypeError('reader lock released');
+          await state.cancelState(reason);
+        },
         releaseLock() { if (state.pending) throw new TypeError('pending read'); released=true; state.locked=false; }
       };
     }
     async cancel(reason) {
       if (this.locked) throw new TypeError('stream is locked');
-      this.queue = [];
-      this.queuedBytes = 0;
-      if (!this.ended && !this.failure) this.controller.close();
-      if (this.source.cancel) await this.source.cancel(reason);
+      await this.cancelState(reason);
     }
     async *values() {
       const reader = this.getReader();
+      let completed = false;
       try {
         while (true) {
           const item = await reader.read();
-          if (item.done) return;
+          if (item.done) {
+            completed = true;
+            return;
+          }
           yield item.value;
         }
       } finally {
-        reader.releaseLock();
+        try {
+          if (!completed) await reader.cancel();
+        } finally {
+          reader.releaseLock();
+        }
       }
     }
     [Symbol.asyncIterator]() { return this.values(); }
