@@ -968,6 +968,10 @@ if (typeof TextDecoder === 'undefined') {
         output += String.fromCodePoint(value);
         index += needed + 1;
       }
+      if (!stream) {
+        this.pending = [];
+        this.bomChecked = false;
+      }
       return output;
     }
   }
@@ -1587,6 +1591,9 @@ mod tests {
                 bomStreamer.decode(new Uint8Array([0xbb]), {stream: true}),
                 bomStreamer.decode(new Uint8Array([0xbf, 65]), {stream: true}),
               ].join('|');
+              const reused = new TextDecoder();
+              reused.decode(new Uint8Array([65]));
+              const reusedBom = reused.decode(new Uint8Array([0xef, 0xbb, 0xbf, 65]));
               const flushing = new TextDecoder();
               flushing.decode(new Uint8Array([0xe2, 0x82]), {stream: true});
               const flushed = flushing.decode();
@@ -1604,7 +1611,7 @@ mod tests {
                 shortRead: short.read, shortWritten: short.written,
                 decoded, bom, keptBomLength: keptBom.length, keptBomCode: keptBom.charCodeAt(0),
                 invalidLength: invalid.length, invalidCode: invalid.charCodeAt(0),
-                truncated, interrupted, streamed, streamedBom, flushed, fatalIncomplete, fatal
+                truncated, interrupted, streamed, streamedBom, reusedBom, flushed, fatalIncomplete, fatal
               };
             }"#,
         );
@@ -1641,6 +1648,7 @@ mod tests {
         assert_eq!(json["interrupted"], "�A");
         assert_eq!(json["streamed"], "||€");
         assert_eq!(json["streamedBom"], "||A");
+        assert_eq!(json["reusedBom"], "A");
         assert_eq!(json["flushed"], "�");
         assert_eq!(json["fatalIncomplete"], true);
         assert_eq!(json["fatal"], true);
