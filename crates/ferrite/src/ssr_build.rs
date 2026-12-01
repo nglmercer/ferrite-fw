@@ -17,6 +17,9 @@ pub struct SsrRendererArtifact {
     pub graph: CompiledModuleGraph,
     /// Extracted stylesheet output paths in dependency order.
     pub stylesheets: Vec<String>,
+    /// Stylesheets whose bytes are already published as identical client assets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_stylesheets: Vec<String>,
 }
 
 pub(crate) fn is_relative_base(base: &str) -> bool {
@@ -107,15 +110,18 @@ impl SsrRendererArtifact {
                 .with_relative_base_assets(is_relative_base(base)),
         );
         let mut seen = HashSet::new();
+        let client_stylesheets: HashSet<_> = self.client_stylesheets.iter().collect();
         let styles: Vec<_> = self
             .stylesheets
             .into_iter()
             .filter(|file| seen.insert(file.clone()))
             .map(|file| {
-                format!(
-                    "{}ssr-assets/{file}",
+                let prefix = if client_stylesheets.contains(&file) {
                     crate::loader::with_trailing_slash(base)
-                )
+                } else {
+                    format!("{}ssr-assets/", crate::loader::with_trailing_slash(base))
+                };
+                format!("{prefix}{file}")
             })
             .collect();
         Ok(std::sync::Arc::new(ferrite_ssr::FnAdapter::new(
@@ -173,6 +179,7 @@ impl SsrRendererArtifact {
                     documents: vec![],
                     graph,
                     stylesheets,
+                    client_stylesheets: Vec::new(),
                 };
                 artifact.validate()?;
                 Ok(artifact)
@@ -196,11 +203,14 @@ pub fn write_built_ssr_artifact(server_dir: &Path) -> Result<SsrRendererArtifact
         .values()
         .find(|entry| entry.is_entry == Some(true))
         .expect("validated single entry");
+    let stylesheets = entry.css.clone();
+    let client_stylesheets = client_identical_styles(server_dir, &stylesheets);
     let artifact = SsrRendererArtifact {
         documents: Vec::new(),
         version: SsrRendererArtifact::VERSION,
         graph,
-        stylesheets: entry.css.clone(),
+        stylesheets,
+        client_stylesheets,
     };
     artifact.validate()?;
     std::fs::write(
@@ -350,6 +360,22 @@ fn output_id(file: &str) -> Result<String> {
         )));
     }
     Ok(format!("/{file}"))
+}
+
+pub(crate) fn client_identical_styles(server_dir: &Path, stylesheets: &[String]) -> Vec<String> {
+    let Some(out_dir) = server_dir.parent() else {
+        return Vec::new();
+    };
+    stylesheets
+        .iter()
+        .filter(|file| {
+            std::fs::read(out_dir.join(file))
+                .ok()
+                .zip(std::fs::read(out_dir.join("ssr-assets").join(file)).ok())
+                .is_some_and(|(client, ssr)| client == ssr)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Write selected document graphs from final emitted chunks and client shells.
@@ -654,6 +680,7 @@ mod validation_tests {
                 }],
             },
             stylesheets: vec!["assets/style.css".into()],
+            client_stylesheets: Vec::new(),
         };
         let bytes = serde_json::to_vec(&artifact).unwrap();
         assert!(SsrRendererArtifact::from_bytes(&bytes).is_ok());

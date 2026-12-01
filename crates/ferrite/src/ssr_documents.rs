@@ -10,6 +10,9 @@ pub struct SsrDocumentArtifact {
     pub route: Option<String>,
     pub graph: CompiledModuleGraph,
     pub stylesheets: Vec<String>,
+    /// Stylesheets whose bytes are already published as identical client assets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_stylesheets: Vec<String>,
     /// Transformed client HTML. None uses the host's default shell.
     pub shell: Option<String>,
 }
@@ -48,6 +51,7 @@ pub(crate) fn validate_documents(artifact: &SsrRendererArtifact) -> Result<()> {
             documents: vec![],
             graph: doc.graph.clone(),
             stylesheets: doc.stylesheets.clone(),
+            client_stylesheets: doc.client_stylesheets.clone(),
         }
         .validate()?;
     }
@@ -73,6 +77,7 @@ pub(crate) fn document_adapter(
             documents: vec![],
             graph: doc.graph,
             stylesheets: doc.stylesheets,
+            client_stylesheets: doc.client_stylesheets,
         };
         adapters.push((
             doc.route,
@@ -116,6 +121,7 @@ pub(crate) fn document_adapter(
         },
     )))
 }
+
 pub(crate) fn write_documents(
     artifact: &mut SsrRendererArtifact,
     server_dir: &Path,
@@ -154,16 +160,11 @@ pub(crate) fn write_documents(
         let shell = shell
             .map(|path| std::fs::read_to_string(config.out_dir().join(path)))
             .transpose()?;
-        if shell
-            .as_ref()
-            .map_or_else(
-                || std::fs::read_to_string(config.out_dir().join("index.html")),
-                |shell| Ok(shell.clone()),
-            )?
-            .matches("<!--ssr-outlet-->")
-            .count()
-            != 1
-        {
+        let effective_shell = shell.as_ref().map_or_else(
+            || std::fs::read_to_string(config.out_dir().join("index.html")),
+            |shell| Ok(shell.clone()),
+        )?;
+        if effective_shell.matches("<!--ssr-outlet-->").count() != 1 {
             return Err(FerriteError::Ssr(
                 "document shell requires exactly one ssr-outlet".into(),
             ));
@@ -173,10 +174,14 @@ pub(crate) fn write_documents(
         for module in &mut graph.modules {
             module.url = Some(module.id.clone());
         }
+        let stylesheets = entry.css.clone();
+        let client_stylesheets =
+            crate::ssr_build::client_identical_styles(server_dir, &stylesheets);
         artifact.documents.push(SsrDocumentArtifact {
             route,
             graph,
-            stylesheets: entry.css.clone(),
+            stylesheets,
+            client_stylesheets,
             shell,
         });
     }
