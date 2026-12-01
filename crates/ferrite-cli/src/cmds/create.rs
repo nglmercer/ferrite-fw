@@ -77,11 +77,13 @@ pub(crate) async fn create(args: CreateArgs) -> ferrite::Result<()> {
             "embedded framework compilation requires a Ferrite binary built with --features rquickjs; use --compiler-host node for the transitional external host".into(),
         ));
     }
-    if args.ssr_runtime.as_deref() != profile.ssr_runtime {
-        return Err(ferrite::FerriteError::Config(match profile.ssr_runtime {
-            Some(runtime) => format!("{framework}/{}/{} requires --ssr-runtime {runtime}; compiler host and rendering runtime are separate", args.language, args.rendering),
-            None => "--ssr-runtime requires an SSR template; client profiles have no server renderer".into(),
-        }));
+    if let Some(runtime) = args.ssr_runtime.as_deref() {
+        if Some(runtime) != profile.ssr_runtime {
+            return Err(ferrite::FerriteError::Config(match profile.ssr_runtime {
+                Some(expected) => format!("{framework}/{}/{} supports --ssr-runtime {expected}, not {runtime}; compiler host and rendering runtime are separate", args.language, args.rendering),
+                None => "--ssr-runtime requires an SSR template; client profiles have no server renderer".into(),
+            }));
+        }
     }
     let ssr_runtime_available = match profile.ssr_runtime {
         Some("rquickjs") => cfg!(feature = "rquickjs"),
@@ -242,6 +244,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ssr_generation_uses_profile_runtime_by_default() {
+        let root = tempfile::tempdir().unwrap();
+        for framework in ["react", "vue", "svelte"] {
+            let path = root.path().join(framework);
+            let mut request = args(&path);
+            request.framework = Some(framework.into());
+            request.rendering = "ssr".into();
+            request.no_install = true;
+            if cfg!(feature = "rquickjs") {
+                create(request).await.unwrap();
+                let config = std::fs::read_to_string(path.join("ferrite.toml")).unwrap();
+                assert!(config.contains("backend = \"rquickjs\""), "{config}");
+            } else {
+                assert!(create(request)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--features rquickjs"));
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn vue_ssr_hosts_and_runtime_are_validated_before_publication() {
         let root = tempfile::tempdir().unwrap();
         for (compiler, runtime, expected) in [
@@ -250,8 +276,11 @@ mod tests {
                 Some("rquickjs"),
                 "does not support compiler host",
             ),
-            (Some("node"), None, "--ssr-runtime rquickjs"),
-            (Some("node"), Some("node"), "--ssr-runtime rquickjs"),
+            (
+                Some("node"),
+                Some("node"),
+                "supports --ssr-runtime rquickjs",
+            ),
         ] {
             let path = root.path().join("invalid");
             let mut request = args(&path);

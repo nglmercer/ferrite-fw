@@ -204,7 +204,7 @@ pub(crate) struct CreateArgs {
     /// Legacy template alias (`vanilla`).
     #[arg(long)]
     pub(crate) template: Option<String>,
-    /// Framework owner (`vanilla`, `vue`, `svelte`; see --list-templates).
+    /// Framework owner (`vanilla`, `react`, `vue`, `svelte`; see --list-templates).
     #[arg(long)]
     pub(crate) framework: Option<String>,
     /// Explicit compiler host (`native` or `node`); required for Node profiles.
