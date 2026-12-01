@@ -44,6 +44,119 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_require_candidates_follow_require_export_conditions() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("node_modules/condpkg");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"condpkg","exports":{".":{"import":"./esm.js","require":"./missing.cjs"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(package.join("esm.js"), "export default 1;").unwrap();
+        let resolver = test_resolver(temp.path().to_path_buf());
+        let candidates =
+            resolver.unresolved_package_candidates("condpkg", &ModuleId::new("/src/importer.js"));
+        assert!(
+            candidates.contains(&package.join("missing.cjs")),
+            "{candidates:?}"
+        );
+        assert!(
+            !candidates.contains(&package.join("esm.js")),
+            "{candidates:?}"
+        );
+    }
+
+    #[test]
+    fn unresolved_require_candidates_include_locked_entrypoints() {
+        let temp = tempfile::tempdir().unwrap();
+        let package_dir = temp.path().join(".ferrite/npm/packages/locked@1.0.0");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        std::fs::write(
+            package_dir.join("package.json"),
+            r#"{"name":"locked","version":"1.0.0","main":"missing-entry.js"}"#,
+        )
+        .unwrap();
+        let package = ferrite_npm::LockedPackage {
+            name: "locked".into(),
+            version: "1.0.0".into(),
+            source: "npm".into(),
+            ..Default::default()
+        };
+        let lock = ferrite_npm::Lockfile {
+            importers: [(
+                ".".into(),
+                ferrite_npm::LockedImporter {
+                    optional_dependencies: Vec::new(),
+                    specifiers: [("locked".into(), "1.0.0".into())].into(),
+                    dependencies: [("locked".into(), package.id())].into(),
+                },
+            )]
+            .into(),
+            package: vec![package],
+            ..Default::default()
+        };
+        lock.write(&temp.path().join("ferrite.lock")).unwrap();
+        let resolver = test_resolver(temp.path().to_path_buf());
+        let candidates =
+            resolver.unresolved_package_candidates("locked", &ModuleId::new("/src/importer.js"));
+        assert!(
+            candidates.contains(&package_dir.join("missing-entry.js")),
+            "{candidates:?}"
+        );
+    }
+
+    #[test]
+    fn unresolved_require_candidates_bound_self_expanding_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let resolver = Resolver::new(
+            temp.path().to_path_buf(),
+            &ResolveConfig {
+                alias: [("pkg".to_string(), "pkg/compat".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        assert!(resolver
+            .unresolved_package_candidates("pkg", &ModuleId::new("/src/importer.js"))
+            .is_empty());
+    }
+
+    #[test]
+    fn unresolved_require_candidates_follow_package_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("node_modules/actual-pkg");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"actual-pkg","main":"missing-alias-entry.js"}"#,
+        )
+        .unwrap();
+        let resolver = Resolver::new(
+            temp.path().to_path_buf(),
+            &ResolveConfig {
+                alias: [("alias".to_string(), "actual-pkg".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        let candidates =
+            resolver.unresolved_package_candidates("alias", &ModuleId::new("/src/importer.js"));
+        assert!(
+            candidates.contains(&package.join("missing-alias-entry.js")),
+            "{candidates:?}"
+        );
+        assert!(
+            !candidates
+                .iter()
+                .any(|path| path.ends_with("node_modules/alias/package.json")),
+            "{candidates:?}"
+        );
+    }
+
+    #[test]
     fn package_split() {
         assert_eq!(split_package("react"), ("react".to_string(), String::new()));
         assert_eq!(
