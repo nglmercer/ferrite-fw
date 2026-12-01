@@ -290,15 +290,25 @@ impl Resolver {
         importer: &ModuleId,
     ) -> Vec<PathBuf> {
         let (specifier, _) = split_query(specifier);
+        let mut specifier = specifier.to_string();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(mapped) = self.apply_alias(&specifier) {
+            if !seen.insert(specifier.clone()) {
+                return Vec::new();
+            }
+            specifier = mapped;
+        }
         if specifier.starts_with("./")
             || specifier.starts_with("../")
+            || matches!(specifier.as_str(), "." | "..")
             || specifier.starts_with('/')
-            || specifier.starts_with("node:")
-            || specifier.contains(":")
         {
+            return self.unresolved_file_candidates(&specifier, importer);
+        }
+        if specifier.starts_with("node:") || specifier.contains(':') {
             return Vec::new();
         }
-        let (name, subpath) = split_package(specifier);
+        let (name, subpath) = split_package(&specifier);
         if name.is_empty() {
             return Vec::new();
         }
@@ -312,54 +322,69 @@ impl Resolver {
                     );
                     candidates.push(dir.join("package.json"));
                 }
+                if let Ok(active) = lock.active_graph(&ferrite_npm::InstallPlatform::current()) {
+                    let base = self.importer_dir(importer);
+                    let owner = lock
+                        .package
+                        .iter()
+                        .filter(|package| {
+                            base.starts_with(self.npm_store.join(package.id()))
+                                || package
+                                    .path
+                                    .as_ref()
+                                    .is_some_and(|path| base.starts_with(self.root.join(path)))
+                        })
+                        .max_by_key(|package| package.path.as_ref().map_or(0, String::len));
+                    let target = if let Some(owner) = owner {
+                        if owner.name == name {
+                            Some(owner.id())
+                        } else {
+                            active
+                                .dependencies
+                                .get(&owner.id())
+                                .and_then(|edges| edges.get(&name))
+                                .cloned()
+                        }
+                    } else {
+                        lock.importers
+                            .iter()
+                            .filter(|(path, _)| base.starts_with(self.root.join(path)))
+                            .max_by_key(|(path, _)| path.len())
+                            .and_then(|(path, _)| {
+                                active
+                                    .importers
+                                    .get(path)
+                                    .and_then(|edges| edges.get(&name))
+                                    .cloned()
+                            })
+                    };
+                    if let Some(id) = target {
+                        if let Some(package) = lock.package_by_id(&id) {
+                            let dir = package.path.as_ref().map_or_else(
+                                || self.npm_store.join(&id),
+                                |path| self.root.join(path),
+                            );
+                            candidates
+                                .extend(self.require_package_entry_candidates(&dir, &subpath));
+                        }
+                    }
+                }
             }
+            candidates.sort();
+            candidates.dedup();
+            return candidates;
+        }
+        if let Ok(Some(dir)) = self.find_store_package(&name) {
+            candidates.extend(self.require_package_entry_candidates(&dir, &subpath));
+            candidates.sort();
+            candidates.dedup();
+            return candidates;
         }
         let mut dir = self.importer_dir(importer);
         loop {
             if is_under(&dir, &self.root) {
                 let package_dir = dir.join("node_modules").join(&name);
-                candidates.push(package_dir.join("package.json"));
-                for entry in ["index", "main"] {
-                    candidates.extend(
-                        self.extensions
-                            .iter()
-                            .map(|ext| package_dir.join(format!("{entry}{ext}"))),
-                    );
-                }
-                if !subpath.is_empty() {
-                    candidates.extend(file_probe_candidates(
-                        &package_dir.join(subpath.trim_start_matches('/')),
-                        &self.extensions,
-                    ));
-                }
-                if package_dir.is_dir() {
-                    if let Ok(Some(pkg)) = read_package_json(&package_dir) {
-                        for entry in [&pkg.module, &pkg.main].into_iter().flatten() {
-                            candidates.extend(file_probe_candidates(
-                                &package_dir.join(entry.trim_start_matches("./")),
-                                &self.extensions,
-                            ));
-                        }
-                        if let Some(exports) = pkg.exports {
-                            let export_subpath = if subpath.is_empty() {
-                                ".".to_string()
-                            } else {
-                                format!(".{subpath}")
-                            };
-                            if let Ok(Some(target)) = resolve_package_map(
-                                &exports,
-                                &export_subpath,
-                                &self.conditions,
-                                MapKind::Exports,
-                            ) {
-                                if let Some(relative) = target.strip_prefix("./") {
-                                    let (path, _) = crate::exports::split_target_suffix(relative);
-                                    candidates.push(package_dir.join(path));
-                                }
-                            }
-                        }
-                    }
-                }
+                candidates.extend(self.require_package_entry_candidates(&package_dir, &subpath));
             }
             if dir == self.root || !dir.pop() {
                 break;
@@ -367,6 +392,53 @@ impl Resolver {
         }
         candidates.sort();
         candidates.dedup();
+        candidates
+    }
+
+    /// Candidate files for the exact CommonJS package resolution path. Package
+    /// maps select condition targets without extension probing; `main` and
+    /// subpath fallback use normal file probing.
+    fn require_package_entry_candidates(&self, package_dir: &Path, subpath: &str) -> Vec<PathBuf> {
+        let mut candidates = vec![package_dir.join("package.json")];
+        let pkg = read_package_json(package_dir).ok().flatten();
+        if let Some(exports) = pkg.as_ref().and_then(|pkg| pkg.exports.clone()) {
+            let export_subpath = if subpath.is_empty() {
+                ".".to_string()
+            } else {
+                format!(".{subpath}")
+            };
+            let mut conditions = self.conditions.clone();
+            conditions.retain(|condition| condition != "import" && condition != "module");
+            if !conditions.iter().any(|condition| condition == "require") {
+                conditions.push("require".into());
+            }
+            if let Ok(Some(target)) =
+                resolve_package_map(&exports, &export_subpath, &conditions, MapKind::Exports)
+            {
+                if let Some(relative) = target.strip_prefix("./") {
+                    let (path, _) = crate::exports::split_target_suffix(relative);
+                    candidates.push(package_dir.join(path));
+                }
+            }
+            return candidates;
+        }
+        if !subpath.is_empty() {
+            candidates.extend(file_probe_candidates(
+                &package_dir.join(subpath.trim_start_matches('/')),
+                &self.extensions,
+            ));
+            return candidates;
+        }
+        if let Some(main) = pkg.as_ref().and_then(|pkg| pkg.main.as_ref()) {
+            candidates.extend(file_probe_candidates(
+                &package_dir.join(main.trim_start_matches("./")),
+                &self.extensions,
+            ));
+        }
+        candidates.extend(file_probe_candidates(
+            &package_dir.join("index.js"),
+            &self.extensions,
+        ));
         candidates
     }
 
