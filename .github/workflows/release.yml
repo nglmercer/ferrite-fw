@@ -64,6 +64,7 @@ jobs:
             --output release-out \
             --strip \
             --deep-smoke \
+            --ssr-smoke \
             "${version_args[@]}"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
