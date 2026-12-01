@@ -462,11 +462,15 @@ impl DevServer {
         &self,
         importer: &ferrite_core::ModuleId,
         specifier: &str,
+        environment: &ferrite_core::Environment,
     ) -> Vec<String> {
         if is_bare_specifier(specifier) {
-            return self
-                .inner
-                .client_resolver
+            let resolver = if environment.kind.is_ssr() {
+                &self.inner.ssr_resolver
+            } else {
+                &self.inner.client_resolver
+            };
+            return resolver
                 .unresolved_package_candidates(specifier, importer)
                 .into_iter()
                 .map(|path| ferrite_core::normalize_path(&path))
@@ -586,7 +590,11 @@ impl DevServer {
                 // A require lexically protected by catch must fail when invoked,
                 // not while compiling the module; omitting its case preserves that.
                 Err(error) if caught => {
-                    dependencies.extend(self.missing_require_candidates(&module.id, specifier));
+                    dependencies.extend(self.missing_require_candidates(
+                        &module.id,
+                        specifier,
+                        environment,
+                    ));
                     resolution_errors
                         .insert(specifier.clone(), Self::node_resolution_error(&error));
                     continue;
@@ -655,7 +663,11 @@ impl DevServer {
                     resolutions.insert(specifier.clone(), target);
                 }
                 Err(error) if caught => {
-                    dependencies.extend(self.missing_require_candidates(&module.id, specifier));
+                    dependencies.extend(self.missing_require_candidates(
+                        &module.id,
+                        specifier,
+                        environment,
+                    ));
                     resolution_errors
                         .insert(specifier.clone(), Self::node_resolution_error(&error));
                 }

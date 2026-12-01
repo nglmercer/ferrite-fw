@@ -216,6 +216,49 @@ async fn maps_exports_cache_and_library_parity() {
     server.close();
 }
 
+#[tokio::test]
+async fn optional_require_candidates_use_ssr_conditions() {
+    let project = ferrite_test::TempProject::new(&[
+        ("index.html", "<script type='module' src='/main.js'></script>"),
+        ("main.js", "import value from './optional-env.cjs'; globalThis.value = value;"),
+        ("optional-env.cjs", "let value = 'fallback'; try { value = require('envpkg').value; } catch (error) { if (!error || error.code !== 'MODULE_NOT_FOUND') throw error; } module.exports = value;"),
+        ("node_modules/envpkg/package.json", r#"{"name":"envpkg","exports":{".":{"browser":"./missing-browser.js","node-compatible":"./missing-ssr.js","default":"./missing-default.js"}}}"#),
+    ]);
+    let server = DevServer::new(project.resolve_config(), vec![])
+        .await
+        .unwrap();
+    for (environment, expected, unexpected) in [
+        ("client", "missing-browser.js", "missing-ssr.js"),
+        ("ssr", "missing-ssr.js", "missing-browser.js"),
+    ] {
+        let module = server
+            .pipeline_module(
+                &ModuleId::new("/optional-env.cjs?ferrite-cjs-factory"),
+                None,
+                environment,
+            )
+            .await
+            .unwrap();
+        assert!(
+            module
+                .dependencies
+                .iter()
+                .any(|path| path.ends_with(expected)),
+            "{environment} dependencies missing {expected}: {:?}",
+            module.dependencies
+        );
+        assert!(
+            !module
+                .dependencies
+                .iter()
+                .any(|path| path.ends_with(unexpected)),
+            "{environment} dependencies included {unexpected}: {:?}",
+            module.dependencies
+        );
+    }
+    server.close();
+}
+
 async fn browser_interaction(kind: BrowserKind) {
     let executable = match kind {
         BrowserKind::Chromium => ferrite_e2e::find_chromium(None),
