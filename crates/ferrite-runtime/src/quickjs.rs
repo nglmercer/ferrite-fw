@@ -764,11 +764,17 @@ fn split_guest_host_port(value: &str) -> Option<(&str, Option<Option<u16>>)> {
             return Some((host, None));
         }
         let port = remainder.strip_prefix(':')?;
+        if port.is_empty() {
+            return Some((host, None));
+        }
         return parse_guest_port(port).map(|port| (host, Some(port)));
     }
     if let Some(index) = value.rfind(':') {
         let host = &value[..index];
         let port = &value[index + 1..];
+        if port.is_empty() {
+            return Some((host, None));
+        }
         return parse_guest_port(port).map(|port| (host, Some(port)));
     }
     Some((value, None))
@@ -790,7 +796,14 @@ fn mutate_guest_url(href: String, part: String, value: String) -> String {
             "password" => mutated
                 .set_password((!value.is_empty()).then_some(value.as_str()))
                 .is_ok(),
-            "hostname" => mutated.set_host(Some(&value)).is_ok(),
+            "hostname" => {
+                let bracketed = value.starts_with('[') && value.ends_with(']');
+                if !bracketed && value.contains(':') {
+                    false
+                } else {
+                    mutated.set_host(Some(&value)).is_ok()
+                }
+            }
             "host" => {
                 let Some((host, port)) = split_guest_host_port(&value) else {
                     return false;
@@ -1216,6 +1229,22 @@ if (typeof URL === 'undefined') {
   function ferriteSearchPairs(input) {
     return JSON.parse(globalThis.__ferriteParseUrlSearch(input));
   }
+  function ferriteSearchText(value) {
+    const input = String(value);
+    let output = '';
+    for (let index = 0; index < input.length; index++) {
+      const code = input.charCodeAt(index);
+      if (code >= 0xd800 && code <= 0xdbff && index + 1 < input.length) {
+        const next = input.charCodeAt(index + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          output += input[index] + input[++index];
+          continue;
+        }
+      }
+      output += code >= 0xd800 && code <= 0xdfff ? '\ufffd' : input[index];
+    }
+    return output;
+  }
   class FerriteURLSearchParams {
     constructor(init = '', owner = null) {
       this._owner = owner;
@@ -1223,18 +1252,18 @@ if (typeof URL === 'undefined') {
       if (init === undefined || init === null) return;
       if (init instanceof FerriteURLSearchParams) init = init.toString();
       if (typeof init === 'string') {
-        this._replace(init);
+        this._replace(ferriteSearchText(init));
         return;
       }
       if (typeof init[Symbol.iterator] === 'function') {
         for (const entry of init) {
           const pair = Array.from(entry);
           if (pair.length !== 2) throw new TypeError('URLSearchParams entries must be name/value pairs');
-          this._pairs.push([String(pair[0]), String(pair[1])]);
+          this._pairs.push([ferriteSearchText(pair[0]), ferriteSearchText(pair[1])]);
         }
       } else {
         for (const [name, value] of Object.entries(init)) {
-          this._pairs.push([String(name), String(value)]);
+          this._pairs.push([ferriteSearchText(name), ferriteSearchText(value)]);
         }
       }
       this._sync();
@@ -1247,7 +1276,7 @@ if (typeof URL === 'undefined') {
     }
     get size() { return this._pairs.length; }
     append(name, value) {
-      this._pairs.push([String(name), String(value)]);
+      this._pairs.push([ferriteSearchText(name), ferriteSearchText(value)]);
       this._sync();
     }
     delete(name, value) {
@@ -1275,8 +1304,8 @@ if (typeof URL === 'undefined') {
       return this._pairs.some((pair) => pair[0] === name);
     }
     set(name, value) {
-      name = String(name);
-      value = String(value);
+      name = ferriteSearchText(name);
+      value = ferriteSearchText(value);
       const next = [];
       let written = false;
       for (const pair of this._pairs) {
@@ -1300,12 +1329,28 @@ if (typeof URL === 'undefined') {
     toString() {
       return globalThis.__ferriteSerializeUrlSearch(JSON.stringify(this._pairs));
     }
-    entries() { return this._pairs.map((pair) => [pair[0], pair[1]])[Symbol.iterator](); }
-    keys() { return this._pairs.map((pair) => pair[0])[Symbol.iterator](); }
-    values() { return this._pairs.map((pair) => pair[1])[Symbol.iterator](); }
+    _iterator(kind) {
+      const params = this;
+      let index = 0;
+      return {
+        next() {
+          if (index >= params._pairs.length) return {done: true, value: undefined};
+          const pair = params._pairs[index++];
+          const value = kind === 'entries' ? [pair[0], pair[1]] : kind === 'keys' ? pair[0] : pair[1];
+          return {done: false, value};
+        },
+        [Symbol.iterator]() { return this; }
+      };
+    }
+    entries() { return this._iterator('entries'); }
+    keys() { return this._iterator('keys'); }
+    values() { return this._iterator('values'); }
     forEach(callback, thisArg) {
       if (typeof callback !== 'function') throw new TypeError('URLSearchParams forEach callback must be a function');
-      for (const [name, value] of this._pairs.slice()) callback.call(thisArg, value, name, this);
+      for (let index = 0; index < this._pairs.length; index++) {
+        const pair = this._pairs[index];
+        callback.call(thisArg, pair[1], pair[0], this);
+      }
     }
     [Symbol.iterator]() { return this.entries(); }
   }
@@ -2068,11 +2113,32 @@ mod tests {
               const hostNameOnly = hostUrl.href;
               const sequence = new URLSearchParams([['seq', 'yes']]).get('seq');
               const record = new URLSearchParams({record: 'yes'}).get('record');
+              const loneParams = new URLSearchParams();
+              loneParams.append('a', '1');
+              loneParams.append('x', '\ud800');
+              const loneSerialized = loneParams.toString();
+              const colonHost = new URL('https://x.test:8443/');
+              colonHost.host = 'new.example:';
+              const colonHostPreserved = colonHost.href;
+              colonHost.hostname = 'other.example:443';
+              const colonHostnameIgnored = colonHost.href;
+              const iterative = new URLSearchParams('a=1');
+              const keysIterator = iterative.keys();
+              const firstIteratorKey = keysIterator.next().value;
+              iterative.append('b', '2');
+              const secondIteratorKey = keysIterator.next().value;
+              const visited = [];
+              iterative.forEach((value, key) => {
+                visited.push(key);
+                if (key === 'a') iterative.append('c', '3');
+              });
               const canParseRelative = URL.canParse('../relative', 'https://example.com/base/');
               const canParseInvalid = URL.canParse('not absolute');
               return {
                 initial, mutated, paramsInitial, serializedAfter, keys, entries,
                 liveSerialized, liveAfterReplace, hostWithPort, hostWithoutPort, hostNameOnly,
+                loneSerialized, colonHostPreserved, colonHostnameIgnored,
+                firstIteratorKey, secondIteratorKey, visited: visited.join(','),
                 sequence, record, canParseRelative, canParseInvalid
               };
             }"#,
@@ -2126,6 +2192,12 @@ mod tests {
         assert_eq!(json["hostWithPort"], "https://example.org:8443/base");
         assert_eq!(json["hostWithoutPort"], "https://example.org/base");
         assert_eq!(json["hostNameOnly"], "https://www.example.org/base");
+        assert_eq!(json["loneSerialized"], "a=1&x=%EF%BF%BD");
+        assert_eq!(json["colonHostPreserved"], "https://new.example:8443/");
+        assert_eq!(json["colonHostnameIgnored"], "https://new.example:8443/");
+        assert_eq!(json["firstIteratorKey"], "a");
+        assert_eq!(json["secondIteratorKey"], "b");
+        assert_eq!(json["visited"], "a,b,c");
         assert_eq!(json["sequence"], "yes");
         assert_eq!(json["record"], "yes");
         assert_eq!(json["canParseRelative"], true);
