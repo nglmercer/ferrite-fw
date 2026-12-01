@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub async fn create_dev_ssr_adapter(
     server: &crate::DevServer,
     resolved: &crate::ResolvedConfig,
-    shell: &str,
+    shell: Option<&str>,
 ) -> crate::Result<Arc<dyn ferrite_ssr::SsrAdapter>> {
     crate::config::resolve_js_server_entry(resolved)?.ok_or_else(|| {
         crate::FerriteError::Ssr("no JavaScript/TypeScript server entry found".into())
@@ -18,7 +18,7 @@ pub async fn create_dev_ssr_adapter(
     let runtime = ferrite_ssr::JsSsrAdapter::runtime_for_resolved(resolved);
     let server = Arc::new(server.weak_handle());
     let resolved = Arc::new(resolved.clone());
-    let default_shell = shell.to_string();
+    let default_shell = shell.map(str::to_string);
     let base = if crate::ssr_build::is_relative_base(&resolved.base) {
         "/".into()
     } else {
@@ -56,15 +56,11 @@ pub async fn create_dev_ssr_adapter(
                     .and_then(|entry| entry.shell.as_ref())
                     .or(resolved.ssr.shell.as_ref())
                 {
-                    let shell = server.transform_index_html(&format!("/{path}")).await?;
-                    if shell.matches("<!--ssr-outlet-->").count() != 1 {
-                        return Err(crate::FerriteError::Ssr(
-                            "document shell requires exactly one ssr-outlet".into(),
-                        ));
-                    }
-                    shell
+                    server.transform_index_html(&format!("/{path}")).await?
+                } else if let Some(shell) = &default_shell {
+                    shell.clone()
                 } else {
-                    default_shell
+                    server.transform_index_html("/index.html").await?
                 };
                 if shell.matches("<!--ssr-outlet-->").count() != 1 {
                     return Err(crate::FerriteError::Ssr(

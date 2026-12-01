@@ -162,14 +162,7 @@ pub(crate) async fn create(args: CreateArgs) -> ferrite::Result<()> {
     if args.no_install {
         println!("  ferrite install");
     }
-    println!(
-        "  ferrite {}",
-        if profile.rendering == "ssr" {
-            "ssr"
-        } else {
-            "dev"
-        }
-    );
+    println!("  ferrite {}", "dev");
     Ok(())
 }
 

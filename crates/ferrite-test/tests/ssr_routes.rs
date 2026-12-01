@@ -110,7 +110,7 @@ async fn route_entries_dev_build_and_prerender_share_dispatch() {
         .await
         .unwrap();
     let adapter =
-        ferrite::create_dev_ssr_adapter(&server, &config, "<main><!--ssr-outlet--></main>")
+        ferrite::create_dev_ssr_adapter(&server, &config, Some("<main><!--ssr-outlet--></main>"))
             .await
             .unwrap();
     assertions(adapter.as_ref()).await;
@@ -177,7 +177,7 @@ async fn no_fallback_returns_404_and_route_modules_are_ssr_only() {
         .resolve_entry("/@ferrite/ssr-router", "client")
         .await
         .is_err());
-    let adapter = ferrite::create_dev_ssr_adapter(&server, &config, "<!--ssr-outlet-->")
+    let adapter = ferrite::create_dev_ssr_adapter(&server, &config, Some("<!--ssr-outlet-->"))
         .await
         .unwrap();
     assert_eq!(
