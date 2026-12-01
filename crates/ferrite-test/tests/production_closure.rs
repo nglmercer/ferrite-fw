@@ -198,6 +198,56 @@ async fn firefox_lazy_css_shared_chunks_assets_and_retry() {
 }
 
 #[tokio::test]
+async fn production_dynamic_preload_excludes_development_client() {
+    fn javascript_files(dir: &std::path::Path, output: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                javascript_files(&path, output);
+            } else if path.extension().is_some_and(|extension| extension == "js") {
+                output.push(path);
+            }
+        }
+    }
+    for scope_hoist in [false, true] {
+        let project = ferrite_test::TempProject::new(&[
+            ("index.html", "<script type='module' src='/src/main.js'></script>"),
+            ("src/main.js", "if (import.meta.hot) import.meta.hot.accept(); globalThis.load = () => import('./lazy.js');"),
+            ("src/lazy.js", "import './lazy.css'; export const value = 1;"),
+            ("src/lazy.css", "body { color: rgb(1, 2, 3); }"),
+        ]);
+        let mut config = project.resolve_config_mode("production");
+        config.build.minify = false;
+        config.build.scope_hoist = scope_hoist;
+        ferrite::Builder::new(config.clone(), vec![])
+            .build("client")
+            .await
+            .unwrap();
+        let mut files = Vec::new();
+        javascript_files(&config.out_dir(), &mut files);
+        assert!(!files.is_empty());
+        let javascript = files
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect::<String>();
+        assert!(
+            javascript.contains("Failed to load stylesheet"),
+            "dynamic CSS preload helper missing for scope_hoist={scope_hoist}: {javascript}"
+        );
+        for development_marker in [
+            "/@ferrite/client",
+            "/@ferrite/hmr",
+            "__ferrite_create_hot__",
+        ] {
+            assert!(
+                !javascript.contains(development_marker),
+                "production output leaked {development_marker} for scope_hoist={scope_hoist}: {javascript}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn css_changes_rename_importer_cones_and_final_maps_retain_original_positions() {
     let project = fixture();
     let mut config = project.resolve_config_mode("production");
