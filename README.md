@@ -79,7 +79,7 @@ let app = my_router.merge(server.router());
 | `ferrite-assets` | `?raw`/`?url`/`?inline`/`?worker`/`?wasm`, hashing (§30) |
 | `ferrite-npm` | Registry, semver, tarballs, `ferrite.lock` (§16) |
 | `ferrite-bundler` | Chunks, hashing, manifests, source maps (§37–§39) |
-| `ferrite-runtime` | `JsRuntime` trait, value bridge, pool, opt-in napi-vm backend (§20, §84–§87) |
+| `ferrite-runtime` | `JsRuntime` trait, value bridge, pool, opt-in rquickjs backend (§20, §84–§87) |
 | `ferrite-ssr` | Adapters, externals, `.node` shims, streaming, islands, RPC (§21–§23, §46–§50) |
 | `ferrite-cache` | Memory/disk caches, transform keys (§59–§61) |
 | `ferrite-manifest` | Client + SSR manifest schemas (§40) |
@@ -94,30 +94,26 @@ Plus `packages/ferrite-client` (typed HMR client reference) and
 ## Embedded runtime, `.node`, and import maps
 
 The embedded JS runtime is **disabled by default**: plain builds have no JS
-engine and no Node dependency. Opt in with the `napi-vm` cargo feature
-(pure-Rust [napi-vm](https://github.com/nglmercer/napi-vm) core, no Node):
+engine and no Node dependency. Opt in with the `rquickjs` cargo feature, which
+embeds QuickJS in the Ferrite binary:
 
 ```bash
-cargo build -p ferrite-cli --features napi-vm
-ferrite ssr --runtime napi-vm     # SSR via src/entry-server.* `render(url)`
+cargo build -p ferrite-cli --features rquickjs
+ferrite ssr --runtime rquickjs     # SSR via src/entry-server.* `render(url)`
 ```
 
 ```toml
 # ferrite.toml
 [runtime]
-backend = "napi-vm"              # auto | none | napi-vm
-fuel_budget = 10_000_000         # 0 = engine default
-native_allow = ["native/addon.node"]
-
-[runtime.native_integrity]
-"native/addon.node" = "<64 hex chars>"
+backend = "rquickjs"             # auto | none | rquickjs
+request_timeout_ms = 5000        # 0 disables the wall-clock deadline
+queue_capacity = 64              # 0 = runtime default
+max_request_bytes = 8388608      # 0 = runtime default
 ```
 
-`.node` binaries are always SSR-external (never bundled); without an
-allowlist entry they resolve to a stub that throws an actionable error.
-With the backend enabled, guest `require("./addon.node")` loads real
-Node-API binaries through napi-vm's in-process host (Node-API C ABI;
-V8/NAN/libuv addons stay on napi-vm's Node sidecar and fail loudly).
+Native `.node` addons are outside the current replacement scope: they are
+never bundled, and configuring `runtime.native_allow` with the rquickjs backend
+fails explicitly instead of silently loading a native library.
 
 ```toml
 # ferrite.toml — dev-only import maps (build keeps hashed rewrites)
@@ -178,7 +174,7 @@ production bundle + manifest, SSR foundations (adapters, `ssrLoadModule`,
 externals, streaming, islands, RPC), and the `ferrite` CLI.
 
 Explicitly roadmap (documented at each site): Rolldown backend.
-Shipped since v0.1: opt-in napi-vm embedded backend (no Node), tier-2 JS
+Shipped since v0.1: opt-in rquickjs embedded backend (no Node), tier-2 JS
 plugin hosting (`ferrite_plugin::js_host`), dev import maps, `.node` SSR
 shims, MessagePack/CBOR RPC encodings, source-map chaining, remote
 imports — plus the items below.
@@ -226,12 +222,12 @@ imports — plus the items below.
   pinned runtimes and native compilation. The full component/hook matrix remains
   incomplete.
   Experimental Vue 3.5.22 and
-  Svelte 5.39.6 compilation uses their official project-matched compilers on
-  the explicitly enabled Node compiler host. Client templates are exercised
-  in Chromium/Firefox; server compilation alone does not establish SSR rendering.
-  Complete React Refresh remains unfinished. Vue has an explicitly selected
-  experimental napi-vm SSR profile with real hydration acceptance; React/Svelte
-  full SSR application profiles remain unavailable.
+  Svelte 5.39.6 compilation uses their official project-matched compilers
+  embedded in rquickjs by default; explicit Node compilation remains a
+  transitional fallback. Vue additionally has an experimental community
+  Verter/Rust compiler host with reduced parity. Client templates and focused
+  SSR hydration are exercised in Chromium/Firefox, but complete framework,
+  streaming, compiler-parity and cross-platform matrices remain unfinished.
 - **Tier-3 Node adapter.** `ferrite_plugin::NodeAdapterHost` hosts
   foreign ESM plugins in a real Node.js over JSON-lines stdio
   (`null` = skip). `register_hook_plugin` validates an explicit subset:
