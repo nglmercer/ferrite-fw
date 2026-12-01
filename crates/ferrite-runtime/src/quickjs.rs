@@ -663,6 +663,189 @@ fn decode_stream_chunk(value: &JsValue) -> Result<StreamChunk> {
     })
 }
 
+#[derive(serde::Serialize)]
+struct GuestUrlParts {
+    href: String,
+    protocol: String,
+    username: String,
+    password: String,
+    host: String,
+    hostname: String,
+    port: String,
+    pathname: String,
+    search: String,
+    hash: String,
+    origin: String,
+    error: Option<String>,
+}
+
+fn guest_url_parts(url: url::Url) -> GuestUrlParts {
+    let hostname = url.host_str().unwrap_or_default().to_string();
+    let port = url.port().map(|port| port.to_string()).unwrap_or_default();
+    let host = if port.is_empty() {
+        hostname.clone()
+    } else {
+        format!("{hostname}:{port}")
+    };
+    GuestUrlParts {
+        href: url.as_str().to_string(),
+        protocol: format!("{}:", url.scheme()),
+        username: url.username().to_string(),
+        password: url.password().unwrap_or_default().to_string(),
+        host,
+        hostname,
+        port,
+        pathname: url.path().to_string(),
+        search: url
+            .query()
+            .map(|query| format!("?{query}"))
+            .unwrap_or_default(),
+        hash: url
+            .fragment()
+            .map(|fragment| format!("#{fragment}"))
+            .unwrap_or_default(),
+        origin: url.origin().ascii_serialization(),
+        error: None,
+    }
+}
+
+fn guest_url_json(result: std::result::Result<url::Url, String>) -> String {
+    let parts = match result {
+        Ok(url) => guest_url_parts(url),
+        Err(error) => GuestUrlParts {
+            href: String::new(),
+            protocol: String::new(),
+            username: String::new(),
+            password: String::new(),
+            host: String::new(),
+            hostname: String::new(),
+            port: String::new(),
+            pathname: String::new(),
+            search: String::new(),
+            hash: String::new(),
+            origin: String::new(),
+            error: Some(error),
+        },
+    };
+    serde_json::to_string(&parts)
+        .unwrap_or_else(|_| "{\"error\":\"url serialization failed\"}".into())
+}
+
+fn parse_guest_url(input: String, has_base: bool, base: String) -> String {
+    let parsed = if has_base {
+        url::Url::parse(&base)
+            .map_err(|error| format!("invalid base URL: {error}"))
+            .and_then(|base| {
+                base.join(&input)
+                    .map_err(|error| format!("invalid URL: {error}"))
+            })
+    } else {
+        url::Url::parse(&input).map_err(|error| format!("invalid URL: {error}"))
+    };
+    guest_url_json(parsed)
+}
+
+fn parse_guest_port(value: &str) -> Option<Option<u16>> {
+    if value.is_empty() {
+        return Some(None);
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u16>().ok().map(Some)
+}
+
+fn split_guest_host_port(value: &str) -> Option<(&str, Option<Option<u16>>)> {
+    if let Some(rest) = value.strip_prefix('[') {
+        let end = rest.find(']')? + 1;
+        let host = &value[..=end];
+        let remainder = &value[end + 1..];
+        if remainder.is_empty() {
+            return Some((host, None));
+        }
+        let port = remainder.strip_prefix(':')?;
+        return parse_guest_port(port).map(|port| (host, Some(port)));
+    }
+    if let Some(index) = value.rfind(':') {
+        let host = &value[..index];
+        let port = &value[index + 1..];
+        return parse_guest_port(port).map(|port| (host, Some(port)));
+    }
+    Some((value, None))
+}
+
+fn mutate_guest_url(href: String, part: String, value: String) -> String {
+    let parsed = url::Url::parse(&href).map_err(|error| format!("invalid URL: {error}"));
+    let Ok(original) = parsed else {
+        return guest_url_json(parsed);
+    };
+    let mut mutated = original.clone();
+    let changed = (|| -> bool {
+        match part.as_str() {
+            "protocol" => {
+                let scheme = value.strip_suffix(':').unwrap_or(&value);
+                !scheme.is_empty() && mutated.set_scheme(scheme).is_ok()
+            }
+            "username" => mutated.set_username(&value).is_ok(),
+            "password" => mutated
+                .set_password((!value.is_empty()).then_some(value.as_str()))
+                .is_ok(),
+            "hostname" => mutated.set_host(Some(&value)).is_ok(),
+            "host" => {
+                let Some((host, port)) = split_guest_host_port(&value) else {
+                    return false;
+                };
+                if mutated.set_host(Some(host)).is_err() {
+                    return false;
+                }
+                match port {
+                    Some(port) => mutated.set_port(port).is_ok(),
+                    None => true,
+                }
+            }
+            "port" => {
+                let Some(port) = parse_guest_port(&value) else {
+                    return false;
+                };
+                mutated.set_port(port).is_ok()
+            }
+            "pathname" => {
+                mutated.set_path(&value);
+                true
+            }
+            "search" => {
+                let query = value.strip_prefix('?').unwrap_or(&value);
+                mutated.set_query((!query.is_empty()).then_some(query));
+                true
+            }
+            "hash" => {
+                let fragment = value.strip_prefix('#').unwrap_or(&value);
+                mutated.set_fragment((!fragment.is_empty()).then_some(fragment));
+                true
+            }
+            _ => false,
+        }
+    })();
+    guest_url_json(Ok(if changed { mutated } else { original }))
+}
+
+fn parse_guest_url_search(input: String) -> String {
+    let input = input.strip_prefix('?').unwrap_or(&input);
+    let pairs: Vec<(String, String)> = form_urlencoded::parse(input.as_bytes())
+        .into_owned()
+        .collect();
+    serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".into())
+}
+
+fn serialize_guest_url_search(pairs_json: String) -> String {
+    let pairs: Vec<(String, String)> = serde_json::from_str(&pairs_json).unwrap_or_default();
+    let mut serializer = form_urlencoded::Serializer::new(String::new());
+    for (name, value) in pairs {
+        serializer.append_pair(&name, &value);
+    }
+    serializer.finish()
+}
+
 struct GraphResolver;
 impl Resolver for GraphResolver {
     fn resolve<'js>(
@@ -809,6 +992,14 @@ impl Engine {
                 ctx.globals().set("__ferriteSetTimeout", set_timeout)?;
                 ctx.globals().set("__ferriteSetInterval", set_interval)?;
                 ctx.globals().set("__ferriteClearTimeout", clear_timeout)?;
+                let parse_url = Function::new(ctx.clone(), parse_guest_url)?;
+                let mutate_url = Function::new(ctx.clone(), mutate_guest_url)?;
+                let parse_url_search = Function::new(ctx.clone(), parse_guest_url_search)?;
+                let serialize_url_search = Function::new(ctx.clone(), serialize_guest_url_search)?;
+                ctx.globals().set("__ferriteParseUrl", parse_url)?;
+                ctx.globals().set("__ferriteMutateUrl", mutate_url)?;
+                ctx.globals().set("__ferriteParseUrlSearch", parse_url_search)?;
+                ctx.globals().set("__ferriteSerializeUrlSearch", serialize_url_search)?;
                 ctx.eval::<(), _>(
                     r#"
 if (typeof console === 'undefined') globalThis.console = {log(){},info(){},warn(){},error(){},debug(){},trace(){}};
@@ -1014,6 +1205,174 @@ if (typeof structuredClone === 'undefined') {
     for (const key of Object.keys(value)) clone[key] = structuredClone(value[key], seen);
     return clone;
   };
+}
+
+if (typeof URL === 'undefined') {
+  function ferriteReadUrlParts(input, hasBase, base) {
+    const parts = JSON.parse(globalThis.__ferriteParseUrl(input, hasBase, base));
+    if (parts.error) throw new TypeError(parts.error);
+    return parts;
+  }
+  function ferriteSearchPairs(input) {
+    return JSON.parse(globalThis.__ferriteParseUrlSearch(input));
+  }
+  class FerriteURLSearchParams {
+    constructor(init = '', owner = null) {
+      this._owner = owner;
+      this._pairs = [];
+      if (init === undefined || init === null) return;
+      if (init instanceof FerriteURLSearchParams) init = init.toString();
+      if (typeof init === 'string') {
+        this._replace(init);
+        return;
+      }
+      if (typeof init[Symbol.iterator] === 'function') {
+        for (const entry of init) {
+          const pair = Array.from(entry);
+          if (pair.length !== 2) throw new TypeError('URLSearchParams entries must be name/value pairs');
+          this._pairs.push([String(pair[0]), String(pair[1])]);
+        }
+      } else {
+        for (const [name, value] of Object.entries(init)) {
+          this._pairs.push([String(name), String(value)]);
+        }
+      }
+      this._sync();
+    }
+    _replace(input) {
+      this._pairs = ferriteSearchPairs(input);
+    }
+    _sync() {
+      if (this._owner) this._owner._mutate('search', this.toString());
+    }
+    get size() { return this._pairs.length; }
+    append(name, value) {
+      this._pairs.push([String(name), String(value)]);
+      this._sync();
+    }
+    delete(name, value) {
+      name = String(name);
+      const hasValue = arguments.length > 1;
+      if (hasValue) value = String(value);
+      this._pairs = this._pairs.filter((pair) => pair[0] !== name || (hasValue && pair[1] !== value));
+      this._sync();
+    }
+    get(name) {
+      name = String(name);
+      const pair = this._pairs.find((entry) => entry[0] === name);
+      return pair ? pair[1] : null;
+    }
+    getAll(name) {
+      name = String(name);
+      return this._pairs.filter((entry) => entry[0] === name).map((entry) => entry[1]);
+    }
+    has(name, value) {
+      name = String(name);
+      if (arguments.length > 1) {
+        value = String(value);
+        return this._pairs.some((pair) => pair[0] === name && pair[1] === value);
+      }
+      return this._pairs.some((pair) => pair[0] === name);
+    }
+    set(name, value) {
+      name = String(name);
+      value = String(value);
+      const next = [];
+      let written = false;
+      for (const pair of this._pairs) {
+        if (pair[0] !== name) next.push(pair);
+        else if (!written) {
+          next.push([name, value]);
+          written = true;
+        }
+      }
+      if (!written) next.push([name, value]);
+      this._pairs = next;
+      this._sync();
+    }
+    sort() {
+      this._pairs = this._pairs
+        .map((pair, index) => [pair, index])
+        .sort((left, right) => left[0][0] < right[0][0] ? -1 : left[0][0] > right[0][0] ? 1 : left[1] - right[1])
+        .map((entry) => entry[0]);
+      this._sync();
+    }
+    toString() {
+      return globalThis.__ferriteSerializeUrlSearch(JSON.stringify(this._pairs));
+    }
+    entries() { return this._pairs.map((pair) => [pair[0], pair[1]])[Symbol.iterator](); }
+    keys() { return this._pairs.map((pair) => pair[0])[Symbol.iterator](); }
+    values() { return this._pairs.map((pair) => pair[1])[Symbol.iterator](); }
+    forEach(callback, thisArg) {
+      if (typeof callback !== 'function') throw new TypeError('URLSearchParams forEach callback must be a function');
+      for (const [name, value] of this._pairs.slice()) callback.call(thisArg, value, name, this);
+    }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  class FerriteURL {
+    constructor(input, base) {
+      this._setParts(ferriteReadUrlParts(
+        String(input),
+        base !== undefined,
+        base === undefined ? '' : String(base)
+      ));
+      Object.defineProperty(this, 'searchParams', {
+        value: new FerriteURLSearchParams(this._parts.search, this),
+        writable: false,
+        enumerable: true,
+        configurable: false
+      });
+    }
+    _setParts(parts) {
+      this._parts = parts;
+      if (this.searchParams) this.searchParams._replace(parts.search);
+    }
+    _mutate(part, value) {
+      const parts = JSON.parse(globalThis.__ferriteMutateUrl(this.href, part, String(value)));
+      if (parts.error) throw new TypeError(parts.error);
+      this._setParts(parts);
+    }
+    get href() { return this._parts.href; }
+    set href(value) { this._setParts(ferriteReadUrlParts(String(value), false, '')); }
+    get protocol() { return this._parts.protocol; }
+    set protocol(value) { this._mutate('protocol', value); }
+    get username() { return this._parts.username; }
+    set username(value) { this._mutate('username', value); }
+    get password() { return this._parts.password; }
+    set password(value) { this._mutate('password', value); }
+    get host() { return this._parts.host; }
+    set host(value) { this._mutate('host', value); }
+    get hostname() { return this._parts.hostname; }
+    set hostname(value) { this._mutate('hostname', value); }
+    get port() { return this._parts.port; }
+    set port(value) { this._mutate('port', value); }
+    get pathname() { return this._parts.pathname; }
+    set pathname(value) { this._mutate('pathname', value); }
+    get search() { return this._parts.search; }
+    set search(value) { this._mutate('search', value); }
+    get hash() { return this._parts.hash; }
+    set hash(value) { this._mutate('hash', value); }
+    get origin() { return this._parts.origin; }
+    toString() { return this.href; }
+    toJSON() { return this.href; }
+    static canParse(input, base) {
+      try {
+        ferriteReadUrlParts(String(input), base !== undefined, base === undefined ? '' : String(base));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    static parse(input, base) {
+      try {
+        return new FerriteURL(input, base);
+      } catch {
+        return null;
+      }
+    }
+  }
+  globalThis.URLSearchParams = FerriteURLSearchParams;
+  globalThis.URL = FerriteURL;
 }
 
 if (typeof globalThis.__ferriteStreamBytes === 'undefined') {
@@ -1652,6 +2011,125 @@ mod tests {
         assert_eq!(json["flushed"], "�");
         assert_eq!(json["fatalIncomplete"], true);
         assert_eq!(json["fatal"], true);
+    }
+
+    #[tokio::test]
+    async fn quickjs_url_and_search_params_follow_web_semantics() {
+        let runtime = QuickJsRuntime::with_defaults();
+        let graph = graph(
+            r#"export function render() {
+              const url = new URL('../next?q=1#top', 'https://user:pass@example.com:8443/a/b/');
+              const initial = {
+                href: url.href,
+                protocol: url.protocol,
+                username: url.username,
+                password: url.password,
+                host: url.host,
+                hostname: url.hostname,
+                port: url.port,
+                pathname: url.pathname,
+                search: url.search,
+                hash: url.hash,
+                origin: url.origin,
+                json: url.toJSON()
+              };
+              url.pathname = '/docs';
+              url.search = '?x=hello world&x=2';
+              url.hash = 'intro';
+              const mutated = url.href;
+              const params = new URLSearchParams('a=1&a=2&space=hello+world');
+              const paramsInitial = {
+                size: params.size,
+                first: params.get('a'),
+                all: params.getAll('a').join(','),
+                space: params.get('space'),
+                serializedBefore: params.toString()
+              };
+              params.append('b', 'x y');
+              params.set('a', 'last');
+              const serializedAfter = params.toString();
+              const keys = Array.from(params.keys()).join(',');
+              const entries = Array.from(params.entries()).map((entry) => entry.join(':')).join('|');
+              const live = new URL('https://example.com/?a=1');
+              live.searchParams.set('b', 'two words');
+              const liveSerialized = live.href;
+              live.search = '?c=3';
+              const liveAfterReplace = {
+                href: live.href,
+                b: live.searchParams.get('b'),
+                c: live.searchParams.get('c')
+              };
+              const hostUrl = new URL('https://example.com/base');
+              hostUrl.host = 'example.org:8443';
+              const hostWithPort = hostUrl.href;
+              hostUrl.port = '';
+              const hostWithoutPort = hostUrl.href;
+              hostUrl.hostname = 'www.example.org';
+              const hostNameOnly = hostUrl.href;
+              const sequence = new URLSearchParams([['seq', 'yes']]).get('seq');
+              const record = new URLSearchParams({record: 'yes'}).get('record');
+              const canParseRelative = URL.canParse('../relative', 'https://example.com/base/');
+              const canParseInvalid = URL.canParse('not absolute');
+              return {
+                initial, mutated, paramsInitial, serializedAfter, keys, entries,
+                liveSerialized, liveAfterReplace, hostWithPort, hostWithoutPort, hostNameOnly,
+                sequence, record, canParseRelative, canParseInvalid
+              };
+            }"#,
+        );
+        let value = runtime
+            .invoke_module_graph(
+                graph,
+                "render",
+                vec![],
+                RuntimeEnvironment {
+                    ssr: true,
+                    request_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let json = crate::js_value_to_json(&value).unwrap();
+        assert_eq!(
+            json["initial"]["href"],
+            "https://user:pass@example.com:8443/a/next?q=1#top"
+        );
+        assert_eq!(json["initial"]["protocol"], "https:");
+        assert_eq!(json["initial"]["username"], "user");
+        assert_eq!(json["initial"]["password"], "pass");
+        assert_eq!(json["initial"]["host"], "example.com:8443");
+        assert_eq!(json["initial"]["hostname"], "example.com");
+        assert_eq!(json["initial"]["port"], "8443");
+        assert_eq!(json["initial"]["pathname"], "/a/next");
+        assert_eq!(json["initial"]["search"], "?q=1");
+        assert_eq!(json["initial"]["hash"], "#top");
+        assert_eq!(json["initial"]["origin"], "https://example.com:8443");
+        assert_eq!(json["initial"]["json"], json["initial"]["href"]);
+        assert_eq!(
+            json["mutated"],
+            "https://user:pass@example.com:8443/docs?x=hello%20world&x=2#intro"
+        );
+        assert_eq!(json["paramsInitial"]["size"], 3.0);
+        assert_eq!(json["paramsInitial"]["first"], "1");
+        assert_eq!(json["paramsInitial"]["all"], "1,2");
+        assert_eq!(json["paramsInitial"]["space"], "hello world");
+        assert_eq!(json["serializedAfter"], "a=last&space=hello+world&b=x+y");
+        assert_eq!(json["keys"], "a,space,b");
+        assert_eq!(json["entries"], "a:last|space:hello world|b:x y");
+        assert_eq!(
+            json["liveSerialized"],
+            "https://example.com/?a=1&b=two+words"
+        );
+        assert_eq!(json["liveAfterReplace"]["href"], "https://example.com/?c=3");
+        assert_eq!(json["liveAfterReplace"]["b"], serde_json::Value::Null);
+        assert_eq!(json["liveAfterReplace"]["c"], "3");
+        assert_eq!(json["hostWithPort"], "https://example.org:8443/base");
+        assert_eq!(json["hostWithoutPort"], "https://example.org/base");
+        assert_eq!(json["hostNameOnly"], "https://www.example.org/base");
+        assert_eq!(json["sequence"], "yes");
+        assert_eq!(json["record"], "yes");
+        assert_eq!(json["canParseRelative"], true);
+        assert_eq!(json["canParseInvalid"], false);
     }
 
     #[tokio::test]

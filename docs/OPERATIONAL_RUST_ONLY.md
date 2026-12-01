@@ -23,6 +23,14 @@ deletes the corresponding installed compiler files before building, proving the
 toolchain does not execute or read a project-side compiler program. Selecting `runtime.backend = "rquickjs"` never by itself
 implies that a framework compiler is embedded.
 
+The embedded rquickjs runtime provides the server-rendering web-platform subset
+needed by framework runtimes rather than a full browser API surface. In addition
+to timers, UTF-8 `TextEncoder`/`TextDecoder` (including streaming decode),
+`structuredClone` and the explicit `ReadableStream` subset, `URL` and
+`URLSearchParams` are backed by Rust's WHATWG URL parser/form serializer in the
+host binary. Unsupported browser APIs still fail explicitly instead of being
+silently approximated.
+
 ## Inspect contract
 
 `ferrite inspect --json` exposes `compilerHosts` for the selected framework
