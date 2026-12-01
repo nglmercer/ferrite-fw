@@ -58,6 +58,26 @@ if (typeof globalThis.ReadableStream === 'undefined') {
         releaseLock() { if (state.pending) throw new TypeError('pending read'); released=true; state.locked=false; }
       };
     }
+    async cancel(reason) {
+      if (this.locked) throw new TypeError('stream is locked');
+      this.queue = [];
+      this.queuedBytes = 0;
+      if (!this.ended && !this.failure) this.controller.close();
+      if (this.source.cancel) await this.source.cancel(reason);
+    }
+    async *values() {
+      const reader = this.getReader();
+      try {
+        while (true) {
+          const item = await reader.read();
+          if (item.done) return;
+          yield item.value;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    [Symbol.asyncIterator]() { return this.values(); }
     tee() { throw new TypeError('stream tee is unsupported'); }
     pipeTo() { throw new TypeError('stream pipeTo is unsupported'); }
     pipeThrough() { throw new TypeError('stream pipeThrough is unsupported'); }
