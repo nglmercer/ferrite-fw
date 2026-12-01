@@ -15,11 +15,13 @@ import json
 import os
 import platform
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -57,7 +59,7 @@ def run_binary(binary: Path, args: list[str], cwd: Path, env: dict[str, str], ti
     )
 
 
-def run_smoke(binary: Path, deep: bool = False) -> str:
+def run_smoke(binary: Path, deep: bool = False, ssr: bool = False) -> str:
     env = os.environ.copy()
     env["PATH"] = ""
     with tempfile.TemporaryDirectory(prefix="ferrite-release-smoke-") as temp:
@@ -88,7 +90,102 @@ def run_smoke(binary: Path, deep: bool = False) -> str:
             result = run_binary(binary, ["build"], app, env, timeout=60)
             if result.returncode != 0 or not (app / "dist" / "index.html").is_file():
                 raise RuntimeError(f"release build smoke failed: {result.stderr.strip()}")
+        if ssr:
+            result = run_binary(
+                binary,
+                [
+                    "create",
+                    "ssr-app",
+                    "--framework",
+                    "react",
+                    "--language",
+                    "ts",
+                    "--rendering",
+                    "ssr",
+                    "--no-install",
+                ],
+                temp_path,
+                env,
+                timeout=60,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    "release SSR create smoke failed\n"
+                    f"stdout: {result.stdout}\nstderr: {result.stderr}"
+                )
+            app = temp_path / "ssr-app"
+            result = run_binary(binary, ["install"], app, env, timeout=120)
+            if result.returncode != 0:
+                raise RuntimeError(f"release SSR install smoke failed: {result.stderr.strip()}")
+            result = run_binary(binary, ["build", "--standalone"], app, env, timeout=120)
+            if result.returncode != 0:
+                raise RuntimeError(f"release SSR standalone build failed: {result.stderr.strip()}")
+            smoke_standalone_ssr(app, env)
         return version
+
+
+def unused_tcp_port() -> int:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def smoke_standalone_ssr(app: Path, env: dict[str, str]) -> None:
+    name = "ferrite-app.exe" if os.name == "nt" else "ferrite-app"
+    binary = app / "dist-standalone" / name
+    if not binary.is_file():
+        raise RuntimeError(f"SSR standalone binary is missing: {binary}")
+    port = unused_tcp_port()
+    server_env = env.copy()
+    server_env["PORT"] = str(port)
+    process = subprocess.Popen(
+        [str(binary)],
+        cwd=app,
+        env=server_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    response = b""
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not response:
+            if process.poll() is not None:
+                stdout, stderr = process.communicate()
+                raise RuntimeError(
+                    "SSR standalone exited before serving\n"
+                    f"stdout: {stdout}\nstderr: {stderr}"
+                )
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5) as connection:
+                    connection.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                    connection.settimeout(0.5)
+                    chunks = []
+                    while True:
+                        try:
+                            chunk = connection.recv(65536)
+                        except socket.timeout:
+                            break
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    response = b"".join(chunks)
+            except OSError:
+                time.sleep(0.1)
+        if not response:
+            raise RuntimeError("SSR standalone did not answer an HTTP request")
+        status_line = response.splitlines()[0].decode("iso-8859-1", errors="replace") if response.splitlines() else ""
+        if " 200" not in status_line or b"<h1" not in response:
+            raise RuntimeError(f"SSR standalone returned unexpected response: {response[:300]!r}")
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
 
 
 def reject_appended_payload(binary: Path) -> None:
@@ -158,7 +255,7 @@ def package(args: argparse.Namespace) -> dict:
         shutil.copyfile(source, staged)
         staged.chmod(staged.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         stripped = strip_copy(staged) if args.strip else False
-        smoke_version = run_smoke(staged, deep=args.deep_smoke)
+        smoke_version = run_smoke(staged, deep=args.deep_smoke, ssr=args.ssr_smoke)
         if smoke_version != version:
             raise RuntimeError(
                 f"binary version mismatch: expected {version}, smoke reported {smoke_version}"
@@ -221,6 +318,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True, help="release output directory")
     parser.add_argument("--strip", action="store_true", help="strip the copied executable when a strip tool exists")
     parser.add_argument("--deep-smoke", action="store_true", help="also create and build a vanilla app with the staged binary")
+    parser.add_argument("--ssr-smoke", action="store_true", help="also install, build, package, and serve a React SSR standalone app")
     parser.add_argument("--force", action="store_true", help="replace same-named outputs")
     args = parser.parse_args(argv)
     try:
