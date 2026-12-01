@@ -10,6 +10,9 @@ pub struct SsrDocumentArtifact {
     pub route: Option<String>,
     pub graph: CompiledModuleGraph,
     pub stylesheets: Vec<String>,
+    /// Stylesheets whose bytes are already published as identical client assets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_stylesheets: Vec<String>,
     /// Transformed client HTML. None uses the host's default shell.
     pub shell: Option<String>,
 }
@@ -48,6 +51,7 @@ pub(crate) fn validate_documents(artifact: &SsrRendererArtifact) -> Result<()> {
             documents: vec![],
             graph: doc.graph.clone(),
             stylesheets: doc.stylesheets.clone(),
+            client_stylesheets: doc.client_stylesheets.clone(),
         }
         .validate()?;
     }
@@ -73,6 +77,7 @@ pub(crate) fn document_adapter(
             documents: vec![],
             graph: doc.graph,
             stylesheets: doc.stylesheets,
+            client_stylesheets: doc.client_stylesheets,
         };
         adapters.push((
             doc.route,
@@ -115,31 +120,6 @@ pub(crate) fn document_adapter(
             }
         },
     )))
-}
-
-/// Remove SSR stylesheet preloads already present in the client shell when
-/// both emitted files are byte-identical. Server-only or differently chunked
-/// styles remain under `ssr-assets`; this only drops a redundant copy.
-pub(crate) fn remove_client_shell_duplicates(
-    stylesheets: &mut Vec<String>,
-    config: &ferrite_config::ResolvedConfig,
-    shell: &str,
-) {
-    let out_dir = config.out_dir();
-    let base = crate::loader::with_trailing_slash(&config.base);
-    stylesheets.retain(|file| {
-        let client = out_dir.join(file);
-        let ssr = out_dir.join("ssr-assets").join(file);
-        let identical = std::fs::read(&client)
-            .ok()
-            .zip(std::fs::read(&ssr).ok())
-            .is_some_and(|(client, ssr)| client == ssr);
-        if !identical {
-            return true;
-        }
-        let href = format!("{base}{file}");
-        !shell.contains(&format!("href=\"{href}\"")) && !shell.contains(&format!("href='{href}'"))
-    });
 }
 
 pub(crate) fn write_documents(
@@ -194,12 +174,14 @@ pub(crate) fn write_documents(
         for module in &mut graph.modules {
             module.url = Some(module.id.clone());
         }
-        let mut stylesheets = entry.css.clone();
-        remove_client_shell_duplicates(&mut stylesheets, config, &effective_shell);
+        let stylesheets = entry.css.clone();
+        let client_stylesheets =
+            crate::ssr_build::client_identical_styles(server_dir, &stylesheets);
         artifact.documents.push(SsrDocumentArtifact {
             route,
             graph,
             stylesheets,
+            client_stylesheets,
             shell,
         });
     }

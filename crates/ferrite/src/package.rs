@@ -1257,7 +1257,7 @@ mod tests {
         let artifact = crate::SsrRendererArtifact { documents: Vec::new(),
             version: 1, graph: ferrite_runtime::CompiledModuleGraph { entry: "/entry.js".into(), modules: vec![ferrite_runtime::CompiledModule {
                 id: "/entry.js".into(), code: "export function render(url, request) { return { html: `<h1>standalone ${request.method} ${url}</h1>`, status: 202, headers: [['x-renderer','standalone']] }; }".into(), url: None,
-            }] }, stylesheets: Vec::new(),
+            }] }, stylesheets: Vec::new(), client_stylesheets: Vec::new(),
         };
         std::fs::write(
             fixture.join("server/renderer.json"),

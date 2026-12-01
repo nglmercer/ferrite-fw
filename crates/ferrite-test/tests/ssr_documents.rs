@@ -607,7 +607,7 @@ async fn relative_base_documents_route_and_rewrite_assets_by_depth() {
 }
 
 #[tokio::test]
-async fn built_ssr_drops_only_client_shell_style_duplicates() {
+async fn built_ssr_reuses_client_style_urls_without_changing_order() {
     let p = ferrite_test::TempProject::new(&[
         (
             "index.html",
@@ -616,7 +616,7 @@ async fn built_ssr_drops_only_client_shell_style_duplicates() {
         ("src/main.js", "import './shared.css';"),
         (
             "src/entry-server.js",
-            "import './shared.css';import './server.css';export function render(){return '<h1>styled</h1>'}",
+            "import './server.css';import './shared.css';export function render(){return '<h1>styled</h1>'}",
         ),
         ("src/shared.css", "h1{color:red}"),
         ("src/server.css", "h1{background:blue}"),
@@ -629,8 +629,21 @@ async fn built_ssr_drops_only_client_shell_style_duplicates() {
         .await
         .unwrap();
     let artifact = ferrite::SsrRendererArtifact::read(&reports[1].out_dir).unwrap();
-    assert_eq!(artifact.stylesheets.len(), 1, "{:?}", artifact.stylesheets);
+    assert_eq!(artifact.stylesheets.len(), 2, "{:?}", artifact.stylesheets);
+    assert_eq!(
+        artifact.client_stylesheets.len(),
+        1,
+        "{:?}",
+        artifact.client_stylesheets
+    );
+    let shared = &artifact.client_stylesheets[0];
+    let server = artifact
+        .stylesheets
+        .iter()
+        .find(|file| *file != shared)
+        .unwrap();
     let adapter = artifact
+        .clone()
         .into_adapter(
             Arc::new(ferrite::runtime::quickjs::QuickJsRuntime::with_defaults()),
             std::fs::read_to_string(p.root.join("dist/index.html")).unwrap(),
@@ -641,8 +654,30 @@ async fn built_ssr_drops_only_client_shell_style_duplicates() {
     assert!(rendered.contains("<h1>styled</h1>"), "{rendered}");
     assert_eq!(
         rendered.matches("rel=\"stylesheet\"").count(),
-        2,
+        3,
         "{rendered}"
     );
     assert_eq!(rendered.matches("ssr-assets").count(), 1, "{rendered}");
+    let shared_url = format!("/{shared}");
+    let server_url = format!("/ssr-assets/{server}");
+    let shell_shared = rendered.find(&shared_url).unwrap() + shared_url.len();
+    let injected_shared = rendered[shell_shared..].find(&shared_url).unwrap() + shell_shared;
+    let injected_server = rendered.find(&server_url).unwrap();
+    assert!(
+        injected_server < injected_shared,
+        "SSR style order changed: {rendered}"
+    );
+
+    let alternate_shell = artifact
+        .into_adapter(
+            Arc::new(ferrite::runtime::quickjs::QuickJsRuntime::with_defaults()),
+            "<html><head></head><body><!--ssr-outlet--></body></html>".to_string(),
+            "/",
+        )
+        .unwrap();
+    let alternate = html(alternate_shell.as_ref(), "/").await;
+    assert!(
+        alternate.contains(&shared_url) && alternate.contains(&server_url),
+        "{alternate}"
+    );
 }
