@@ -1443,7 +1443,7 @@ if (typeof URL === 'undefined') {
 if (typeof crypto === 'undefined') globalThis.crypto = {};
 if (typeof crypto.getRandomValues !== 'function') {
   crypto.getRandomValues = function getRandomValues(array) {
-    if (!ArrayBuffer.isView(array) || array instanceof DataView || /^Float(32|64)Array$/.test(array.constructor && array.constructor.name)) {
+    if (!ArrayBuffer.isView(array) || array instanceof DataView || array instanceof Float32Array || array instanceof Float64Array || (typeof Float16Array !== 'undefined' && array instanceof Float16Array)) {
       throw new TypeError('crypto.getRandomValues requires an integer typed array');
     }
     const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
@@ -2278,6 +2278,10 @@ mod tests {
               let quota = false;
               try { crypto.getRandomValues(new Uint8Array(65537)); }
               catch (error) { quota = error && error.name === 'QuotaExceededError'; }
+              let subclassRejected = false;
+              class CustomFloat extends Float32Array {}
+              try { crypto.getRandomValues(new CustomFloat(1)); }
+              catch (error) { subclassRejected = error instanceof TypeError; }
               let floatsRejected = false;
               try { crypto.getRandomValues(new Float32Array(1)); }
               catch (error) { floatsRejected = error instanceof TypeError; }
@@ -2288,7 +2292,8 @@ mod tests {
                 distinct: first !== second,
                 viewFilled,
                 quota,
-                floatsRejected
+                floatsRejected,
+                subclassRejected
               };
             }"#,
         );
@@ -2313,6 +2318,7 @@ mod tests {
             "viewFilled",
             "quota",
             "floatsRejected",
+            "subclassRejected",
         ] {
             assert_eq!(json[key], true, "{key}: {json}");
         }
